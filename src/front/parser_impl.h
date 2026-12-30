@@ -3590,6 +3590,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Type* decayed_type(const Expr* e);
     bool func_has_type(Func* f, Type* fty);
     String sig_key(Type* fty);
+    String c_sig_key(Type* fty);
     String wrap_key(Type* fty);
     i64 func_id(Func* f, Type* sig);
     Expr* func_address(Func* f, SrcLoc loc);

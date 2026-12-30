@@ -1615,6 +1615,7 @@ void Parser::warn_fp_casts() {
                    return g.first->name == s.fn->name && sig_key(visible_func_type(g.first)) == tk;
                }))
             continue;
+        if (unit_langs_ && c_sig_key(visible_func_type(s.fn)) == c_sig_key(s.to)) continue;
         diag_note("FTLC calls through a pointer of another function type only when both signatures are scalar: "
                   "at most six integer and eight floating-point arguments, not variadic");
         warning(Warn::FunctionPointerCast, s.loc,
@@ -1623,16 +1624,17 @@ void Parser::warn_fp_casts() {
     }
 }
 
+String Parser::c_sig_key(Type* t) {
+    Override c_enums(c_enum_keys_, true);
+    String k = sig_key(t);
+    for (const char* cv : {"~kv", "~k", "~v"})
+        for (usize a; (a = k.find(cv)) != String::npos;) k.erase(a, std::strlen(cv));
+    return k;
+}
+
 bool Parser::build_fn_dispatchers() {
     if (defer_dispatchers_) return false;
     bool changed = build_callable_manager();
-    auto bare = [&](Type* t) {
-        Override c_enums(c_enum_keys_, true);
-        String k = sig_key(t);
-        for (const char* cv : {"~kv", "~k", "~v"})
-            for (usize a; (a = k.find(cv)) != String::npos;) k.erase(a, std::strlen(cv));
-        return k;
-    };
     UnorderedMap<String, Vec<String>> by_bare;
     UnorderedMap<Type*, String> vt_keys;
     auto vt_key = [&](Type* vt) -> const String& {
@@ -1643,7 +1645,7 @@ bool Parser::build_fn_dispatchers() {
     if (unit_langs_)
         for (auto& [k, fs] : addr_taken_)
             if (auto f = find_if(fs, [](Func* f) { return !f->cls || f->is_static; }); f != fs.end())
-                by_bare[bare(visible_func_type(*f))].push_back(k);
+                by_bare[c_sig_key(visible_func_type(*f))].push_back(k);
     changed |= build_fp_wide();
     bool cands_checked = false;
     auto data_sigs = fp_to_data_ ? fp_cast_from_.find(String()) : fp_cast_from_.end();
@@ -1711,10 +1713,12 @@ bool Parser::build_fn_dispatchers() {
             }
         }
         Vec<Func*> merged;
-        if (unit_langs_ && !open && via_base.empty()) {
+        // The open scalar scan skips aggregates. A C callback taking a
+        // struct still matches its C++ declaration after enum normalization.
+        if (unit_langs_ && !info.noproto && via_base.empty()) {
             if (info.c_key.empty()) {
                 Type c_view = plain();
-                info.c_key = bare(&c_view);
+                info.c_key = c_sig_key(&c_view);
             }
             if (auto it = by_bare.find(info.c_key); it != by_bare.end())
                 for (const String& k : it->second)
@@ -1722,7 +1726,7 @@ bool Parser::build_fn_dispatchers() {
                         for (Func* f : addr_taken_[k])
                             if (!contains(merged, f)) merged.push_back(f);
             if (!merged.empty())
-                for (Func* f : addr_taken_[sk])
+                for (Func* f : open ? info.open_fns : addr_taken_[sk])
                     if (!contains(merged, f)) merged.push_back(f);
         }
         auto& fns = !merged.empty() ? merged : open ? info.open_fns : !via_base.empty() ? with_bases : addr_taken_[sk];
@@ -1852,7 +1856,9 @@ bool Parser::build_fn_dispatchers() {
         d->rare.own().fp_table.clear();
         auto unknown = [](const Func* f) { return !f->body && f->ty->noproto; };
         auto other_type = [&](Func* f) {
-            return (open || data_arms) && !(f->cls && !f->is_static) && (info.noproto || vt_key(visible_func_type(f)) != sk);
+            if ((!open && !data_arms) || (f->cls && !f->is_static)) return false;
+            Type* vt = visible_func_type(f);
+            return info.noproto || (vt_key(vt) != sk && (info.c_key.empty() || c_sig_key(vt) != info.c_key));
         };
         auto fitted = [&](Func* f, Vec<Expr*> a) {
             return abi_result(call_func(f, unknown(f) ? std::move(a) : abi_args(f->ty->params, f->hidden, a, loc), loc),
