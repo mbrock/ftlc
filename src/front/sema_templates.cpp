@@ -3790,7 +3790,7 @@ Vec<TArg> Parser::parse_template_arg_list(TemplateDef* td_in, const Vec<Template
                         || (rp && g->ty->kind != TypeKind::Ref && !g->nttp);
                     v.back().ref_param = rp;
                 } else if (Type* it = e->ty->is_class() && tp && !tp->is_pack ? nttp_declared_int(td, tp) : nullptr;
-                           it && !in_pattern_ && !reads_dependent(e)) {
+                           it && !in_pattern_ && !reads_dependent(e) && nttp_types_agree(td_in, overloads, v.size())) {
                     Expr* c = nullptr;
                     softly([&] { return (c = user_conversion(e, it)) != nullptr; });
                     i64 x = 0;
