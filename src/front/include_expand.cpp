@@ -3,6 +3,7 @@
 
 #pragma once
 #include <fcntl.h>
+#include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -121,7 +122,26 @@ bool read_whole(const char* path, char* to, usize n) {
     return got == n;
 }
 
-StringView read_included_file(const char* path, String& owned) {
+// A generated header can change between compilations. Compact archives
+// store its bytes once, but each member still records the hash it needs.
+using HeaderVersions = UnorderedMap<String, u64>;
+UnorderedMap<String, UnorderedMap<u64, String>> archived_headers;
+String header_key(const String& path) {
+    return std::filesystem::absolute(path).lexically_normal().string();
+}
+
+StringView read_included_file(const char* path, String& owned, const HeaderVersions* versions) {
+    if (!archived_headers.empty()) {
+        String key = header_key(path);
+        auto it = archived_headers.find(key);
+        if (it != archived_headers.end()) {
+            const auto& texts = it->second;
+            const String* text = nullptr;
+            if (versions && versions->contains(key)) text = &texts.at(versions->at(key));
+            else if (texts.size() == 1 && !std::filesystem::exists(path)) text = &texts.begin()->second;
+            if (text) return StringView(*text).substr(bom_size(text->data(), text->size()));
+        }
+    }
     StringView got;
     if (read_small_file(path, [&](usize n) {
             char* buf = static_cast<char*>(Ftl::arena().alloc(n, 1));
@@ -134,8 +154,8 @@ StringView read_included_file(const char* path, String& owned) {
 }
 
 String (*included_text_filter)(StringView) = nullptr;
-StringView read_included(const char* path, String& owned) {
-    StringView s = read_included_file(path, owned);
+StringView read_included(const char* path, String& owned, const HeaderVersions* versions = nullptr) {
+    StringView s = read_included_file(path, owned, versions);
     if (included_text_filter) owned = included_text_filter(s), s = owned;
     return s;
 }
@@ -152,6 +172,10 @@ String canonical_path(const String& path) {
 
 String file_id(const String& path, usize* size = nullptr, int at = -1, const char* rel = nullptr) {
     Ftl::Track::probe(path);
+    if (size && !archived_headers.empty()) {
+        String key = header_key(path);
+        if (archived_headers.contains(key)) return key;
+    }
     struct stat st;
     if (at == -2 || (at >= 0 ? fstatat(at, rel, &st, 0) : stat(path.c_str(), &st)) != 0 || S_ISDIR(st.st_mode))
         return "";
@@ -195,6 +219,7 @@ struct IncludeFiles {
     }
     UnorderedMap<String, bool> subdirs{};
     bool absent(usize k, StringView name) {
+        if (!archived_headers.empty()) return false;
         usize slash = name.find('/');
         if (slash == StringView::npos) return false;
         String a(name.substr(0, slash));
@@ -612,6 +637,14 @@ struct IncludePlan : Ftl::ProgramFiles {
     Vec<Unique<String>> late_owned;
     Vec<u32> head_lines;
     Vec<Pair<Vec<String>, usize>> searches;
+    Vec<HeaderVersions> versions;
+    StringView read_header(u32 f, String& owned) {
+        return read_included(paths[f].c_str(), owned, versions.empty() ? nullptr : &versions[search_of[f]]);
+    }
+    String identity(const String& path, u32 s) {
+        String id = files->identity(path);
+        return versions.empty() || versions[s].empty() ? id : key(id, s);
+    }
     Vec<u8> search_cxx;
     Vec<u32> search_of;
     u32 search_now = 0;
@@ -662,7 +695,7 @@ struct IncludePlan : Ftl::ProgramFiles {
         if (fresh) {
             paths.push_back(found), found_in.push_back(dir_at), search_of.push_back(s);
             system.push_back(in_system || (dir_at >= 0 && usize(dir_at) >= system_from));
-            auto [c, first] = canon_ids.try_emplace(files->identity(found), u32(id_file.size()));
+            auto [c, first] = canon_ids.try_emplace(identity(found, s), u32(id_file.size()));
             if (first) id_file.push_back(it->second);
             id.push_back(c->second);
         }
@@ -692,7 +725,7 @@ struct IncludePlan : Ftl::ProgramFiles {
                         - p->late_files[twin - n].second;
             } else {
                 String& owned = *p->late_owned.emplace_back(std::make_unique<String>());
-                body = read_included(found.c_str(), owned);
+                body = p->read_header(file, owned);
                 if (owned.empty()) owned = String(body);
                 body = owned;
                 lines = u32(std::ranges::count(owned, '\n')) + 2;
@@ -986,10 +1019,10 @@ struct IncludePlan : Ftl::ProgramFiles {
                     i32 t = target_of(c.file, name, angle, c.next, true, &dir_at, &found);
                     if (t == Builtin) builtins += "#include <" + name + ">\n";
                     late_defs |= t != Builtin;
-                    if (found.empty() || canon_ids.contains(files->identity(found))) continue;
-                    file_of(found, dir_at, search_of[c.file], system[c.file]);
+                    if (found.empty() || canon_ids.contains(identity(found, search_of[c.file]))) continue;
+                    auto [file, fresh_file] = file_of(found, dir_at, search_of[c.file], system[c.file]);
                     String owned;
-                    add(read_included(found.c_str(), owned), {});
+                    add(read_header(file, owned), {});
                     marks.resize(paths.size()), mark_files(paths.size() - 1, paths.size());
                     auto is_define = [](const Mark& m) { return m.kind == MarkDefine; };
                     for (const Mark& m : marks.back().list)
@@ -1069,7 +1102,7 @@ struct IncludePlan : Ftl::ProgramFiles {
             String path;
             i32 target = target_of(f, name, angle, next, c != StringView::npos, &dir_at, &path);
             if (!path.empty() && !ids.contains(key(path, search_of[f]))) {
-                auto same = canon_ids.find(files->identity(path));
+                auto same = canon_ids.find(identity(path, search_of[f]));
                 if (same != canon_ids.end()) {
                     if (share) other_reads.push_back({line + m.line, id_file[same->second]});
                     continue;
@@ -1326,7 +1359,7 @@ struct IncludePlan : Ftl::ProgramFiles {
             for (; k < n; ++k) {
                 String owned;
                 if (got[k] && marks[pending[k].file].done && tail[at[k] - from + got[k] - 1] != '\n') ++marks[pending[k].file].lines;
-                add(got[k] ? StringView(tail).substr(at[k] - from, got[k]) : read_included(paths[pending[k].file].c_str(), owned), {});
+                add(got[k] ? StringView(tail).substr(at[k] - from, got[k]) : read_header(pending[k].file, owned), {});
             }
         }
         pending.clear();

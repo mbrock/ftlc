@@ -1879,6 +1879,7 @@ struct Unit {
     i64 c_stdc_version = 202311;
     Vec<Pair<String, String>> macro_prefix_map;
     Vec<String> headers;
+    Vec<Pair<String, String>> snapshots;
     String defs, undefs;
     bool c_before_c23 = false, gnu89_inline = false, zmm = false;
     u8 contracts = 0;
@@ -2141,6 +2142,10 @@ String serialize_unit(const Unit& u) {
     if (u.quote_count) put_field(out, "quotedirs", std::to_string(u.quote_count));
     put_field(out, "predefs", u.predefs);
     for (const String& h : u.headers) put_field(out, "header", h);
+    for (const auto& [path, text] : u.snapshots) {
+        put_field(out, "snapshot-path", path);
+        put_field(out, "snapshot-text", text);
+    }
     put_field(out, "defs", u.defs), put_field(out, "undefs", u.undefs);
     put_field(out, "source", u.src);
     return out;
@@ -2192,6 +2197,8 @@ bool deserialize_unit(StringView in, Unit& u) {
         else if (key == "predefs") u.predefs = std::move(v);
         else if (key == "source") u.src = std::move(v);
         else if (key == "header") u.headers.push_back(std::move(v));
+        else if (key == "snapshot-path") u.snapshots.emplace_back(std::move(v), "");
+        else if (key == "snapshot-text" && !u.snapshots.empty()) u.snapshots.back().second = std::move(v);
         else if (key == "defs") u.defs = std::move(v), u.summarized = true;
         else if (key == "undefs") u.undefs = std::move(v);
     }
@@ -2362,8 +2369,19 @@ void read_objects(const char* path, Vec<Unit>& units, bool runtime = false) {
                 Ftl::target_name().c_str()
             );
         static UnorderedMap<String, u64> hashes;
+        for (auto& [path, text] : u.snapshots) {
+            u64 hash = Ftl::fnv1a(text);
+            if (!hashes.contains(path) && file_exists(path)) hashes.emplace(path, Ftl::fnv1a(read_file(path.c_str())));
+            if (hashes.contains(path) && hashes.at(path) == hash) continue;
+            auto& texts = archived_headers[header_key(path)];
+            auto [it, added] = texts.try_emplace(hash, std::move(text));
+            if (!added && it->second != text) Ftl::fatal("conflicting snapshots of '%s'", path.c_str());
+        }
+        u.snapshots.clear();
         for (const String& h : u.headers) {
             String file = h.substr(h.find(' ') + 1);
+            auto saved = archived_headers.find(header_key(file));
+            if (saved != archived_headers.end() && saved->second.contains(std::strtoull(h.c_str(), nullptr, 16))) continue;
             auto [it, fresh] = hashes.try_emplace(file, 0);
             if (fresh && !file_exists(file))
                 Ftl::fatal("'%s' was compiled with '%s', which is gone: compile it again", what.c_str(), file.c_str());
@@ -2456,10 +2474,24 @@ bool pull_units(const Vec<Unit>& units, IncludePlan& plan, Vec<u8>& main_lines) 
         const Unit& u = units[k];
         own[k] = u.predefs;
         Pair<Vec<String>, usize> search{u.include_dirs, u.quote_count};
+        // Share include plans unless two units need different contents at
+        // the same path. Keep the search distinct through nested includes.
+        HeaderVersions versions;
+        for (const String& h : u.headers) {
+            String path = header_key(h.substr(h.find(' ') + 1));
+            auto saved = archived_headers.find(path);
+            if (saved == archived_headers.end()) continue;
+            u64 hash = std::strtoull(h.c_str(), nullptr, 16);
+            if (saved->second.contains(hash) && (saved->second.size() > 1 || file_exists(path)))
+                versions.emplace(std::move(path), hash);
+        }
         usize s = 0;
-        while (s < plan.searches.size() && (plan.searches[s] != search || plan.search_cxx[s] != u.cxx)) ++s;
+        while (s < plan.searches.size() && (plan.searches[s] != search || plan.search_cxx[s] != u.cxx || plan.versions[s] != versions)) ++s;
         unit_search.push_back(u32(s));
-        if (s == plan.searches.size()) plan.searches.push_back(std::move(search)), plan.search_cxx.push_back(u.cxx);
+        if (s == plan.searches.size()) {
+            plan.searches.push_back(std::move(search)), plan.search_cxx.push_back(u.cxx);
+            plan.versions.push_back(std::move(versions));
+        }
         String forced = take_forced_includes(own[k]);
         IncludeFiles inc{u.include_dirs, u.quote_count};
         resolve_forced(forced, inc, u.cxx);
@@ -3361,8 +3393,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             for (const String& h : *list)
                 if (struct stat st; seen.insert(h).second && stat(h.c_str(), &st) == 0
                     && S_ISREG(st.st_mode)) {
-                    std::snprintf(hex, sizeof hex, "%016llx ", static_cast<unsigned long long>(Ftl::fnv1a(read_file(h.c_str()))));
-                    u.headers.push_back(hex + canonical_path(h));
+                    String text = read_file(h.c_str());
+                    String path = absolute_spelling(h);
+                    std::snprintf(hex, sizeof hex, "%016llx ", static_cast<unsigned long long>(Ftl::fnv1a(text)));
+                    u.headers.push_back(hex + path);
+                    if (!path.starts_with("/nix/store/")) u.snapshots.emplace_back(path, std::move(text));
                 }
         link_summary(prog, cxx, u);
         String obj = Ftl::Backend::object_file(serialize_unit(u));
