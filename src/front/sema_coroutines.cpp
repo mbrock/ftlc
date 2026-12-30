@@ -50,6 +50,7 @@ usize Parser::lambda_brace_at(usize k) {
 bool Parser::coroutine_body(usize* resume) {
     bool fn_try = is_ident(S_try) && peek(1).kind == Tok::LBrace;
     if (!cxx() || !fn_ || !(is(Tok::LBrace) || fn_try)) return false;
+    if (!fn_try && group_has(pos_, NoCoroutine)) return false;
     usize open = pos_, close = pos_ + fn_try;
     bool coro = false;
     Vec<usize> class_bodies;

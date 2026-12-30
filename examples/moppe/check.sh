@@ -67,3 +67,28 @@ for opt in -O0 -O3; do
     cc "$tmp/game.o" "$tmp/host.c" -pthread -lm -o "$tmp/game"
     FTLC_TEST_ENV=present "$tmp/game"
 done
+
+# Span several parser work ranges. Exercise shared template syntax, left
+# associativity, precedence, parameter packs and an if with an initializer.
+cat > "$tmp/bodies.cpp" <<'EOF'
+struct Point { int x, y; };
+template<class T> constexpr T calc(T a, T b) { return a - b * 2 - 1; }
+static_assert(calc(17, 3) == 10 && calc(23L, 4L) == 14);
+int sum(int a, int b) { return a + b; }
+template<class... T> int forward_sum(T... args) { return sum(args...); }
+EOF
+for i in {1..600}; do
+    echo "int f$i(Point p) { return p.x - p.y * 2 + $i; }"
+done >> "$tmp/bodies.cpp"
+cat >> "$tmp/bodies.cpp" <<'EOF'
+int main() {
+    Point p{13, 4};
+    if (int x = forward_sum(f1(p), f600(p)); x != 611) return 1;
+    return f311(p) != 316;
+}
+EOF
+for jobs in 1 8; do
+    FTLC_NOCACHE=1 FTLC_MIN_PARALLEL_WORK=0 "$FTLC" -std=c++23 -O3 -j"$jobs" "$tmp/bodies.cpp" -o "$tmp/bodies$jobs"
+    "$tmp/bodies$jobs"
+done
+cmp "$tmp/bodies1" "$tmp/bodies8"

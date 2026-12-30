@@ -1831,8 +1831,11 @@ Vec<Expr*> Parser::parse_args() {
     expect(Tok::LParen);
     bool sv_gt = exchange(no_gt_, false), sv_q = exchange(qualified_call_, false);
     if (!accept(Tok::RParen)) {
-        const Token *t = toks_.data(), *e = t + min(closer(pos_ - 1), toks_.size());
-        bool ell = cxx() && std::any_of(t + pos_, e, [](const Token& x) { return x.kind == Tok::Ellipsis; });
+        bool ell = false;
+        if (cxx() && !group_has(pos_ - 1, NoPack)) {
+            const Token *t = toks_.data(), *e = t + min(closer(pos_ - 1), toks_.size());
+            ell = std::any_of(t + pos_, e, [](const Token& x) { return x.kind == Tok::Ellipsis; });
+        }
         do {
             if (!(ell && expand_pack(args))) args.push_back(is(Tok::LBrace) && cxx() ? initializer() : assignment());
         } while (accept(Tok::Comma));

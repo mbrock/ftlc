@@ -3410,6 +3410,39 @@ void Parser::mark_musttail_return(Expr* e, SrcLoc loc) {
                 "result of a call");
 }
 
+Expr* Parser::bind_body_expr(const BodyOp* ops, u8 root) {
+    const BodyOp& op = ops[root];
+    if (!op.right) return unary();
+    usize start = pos_;
+    Expr* l = bind_body_expr(ops, op.left);
+    usize at = pos_;
+    SrcLoc loc = expect(op.token).loc();
+    usize mark = temps_.size();
+    Expr* r = bind_body_expr(ops, op.right);
+    return finish_binary(op.binary, l, r, {loc, start, at, mark, temps_.size()});
+}
+
+Expr* Parser::prepared_return() {
+    if (!cxx() || no_gt_ || pos_ < user_start_ + 2 || toks_[pos_ - 2].kind != Tok::LBrace) return nullptr;
+    usize range = (pos_ - 2 - user_start_) / body_range;
+    if (range >= body_ranges_.size()) return nullptr;
+    const BodyRange& batch = body_ranges_[range];
+    auto it = std::lower_bound(batch.bodies.begin(), batch.bodies.end(), pos_,
+                               [](const ReturnBody& b, usize at) { return b.start < at; });
+    if (it == batch.bodies.end() || it->start != pos_ || pos_ + it->count >= peek_limit()) return nullptr;
+    // Substitution and token rewriting can change the syntax after the
+    // parallel pass. Validate before performing any semantic action.
+    const BodyOp* ops = batch.ops.data() + it->first;
+    if (toks_[pos_ + it->count].kind != Tok::Semi) return nullptr;
+    for (usize i = 0; i < it->count; ++i) {
+        const Token& t = toks_[pos_ + i];
+        if (t.kind != ops[i].token) return nullptr;
+        if (t.kind == Tok::Ident && (t.sym < S_known_end || t.sym == sym_co_await_kw_ || t.sym == sym_co_yield_kw_
+            || t.sym == sym_co_ret_kw_ || t.sym == sym_co_ret_val_)) return nullptr;
+    }
+    return bind_body_expr(ops, it->root);
+}
+
 Stmt* Parser::return_stmt(SrcLoc loc) {
     bool saved_ref = ref_return_ctx_;
     ref_return_ctx_ = cxx() && fn_ && fn_->ty->base && (fn_->ty->base->kind == TypeKind::Ref
@@ -3425,7 +3458,8 @@ Stmt* Parser::return_stmt(SrcLoc loc) {
         }
     }
     usize e_from = pos_;
-    Expr* e = is(Tok::Semi) ? nullptr : is(Tok::LBrace) && cxx() ? initializer() : expression();
+    Expr* e = body_ranges_.empty() ? nullptr : prepared_return();
+    if (!e) e = is(Tok::Semi) ? nullptr : is(Tok::LBrace) && cxx() ? initializer() : expression();
     ref_return_ctx_ = saved_ref;
     if (toks_[e_from - 1].suffix & SufMustTail) [[unlikely]] mark_musttail_return(e, loc);
     if (no_odr_use_fn_ == fn_) {
@@ -4622,7 +4656,7 @@ bool Parser::declares_condition() const {
 }
 
 Expr* Parser::condition_or_decl(Stmt* s, bool decl_only) {
-    if (!cxx()) return expression();
+    if (!cxx() || (!decl_only && group_has(pos_ - 1, SimpleCondition))) return expression();
     bool has_semi = false, init = false;
     for (usize k = pos_; !decl_only; k = top_next(k)) {
         Tok t = toks_[k].kind;

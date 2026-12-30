@@ -2189,6 +2189,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     Vec<Pair<usize, Type*>> tmpl_at_;
     usize prog_end_ = 0;
     void shift_token_tables(usize after, isize by) {
+        body_ranges_.clear();
+        group_flags_.clear();
         for (LexResult::AttrRec& r : lx_.attrs) r.at = u32(r.at + (r.at > after ? by : 0));
         for (LexResult::HostAttr& h : lx_.host_attrs) h.at = u32(h.at + (h.at > after ? by : 0));
         if (prog_end_ > after) prog_end_ = usize(isize(prog_end_) + by);
@@ -6197,6 +6199,32 @@ class Parser : TokenCursor, ParseState, SoftState {
     };
     MoveSource move_source(Expr* e);
     Stmt* return_stmt(SrcLoc loc);
+    // Syntax is shared by all instantiations. No resolved names, types or
+    // mutable AST nodes may escape into these per-token-range buffers.
+    struct BodyOp {
+        Tok token;
+        ExprKind binary;
+        u8 left, right;
+    };
+    struct ReturnBody {
+        u32 start, first;
+        u8 count, root;
+    };
+    struct BodyRange {
+        Vec<ReturnBody> bodies;
+        Vec<BodyOp> ops;
+    };
+    static constexpr usize body_range = 4096;
+    Vec<BodyRange> body_ranges_;
+    enum : u8 { NoCoroutine = 1, NoPack = 2, SimpleCondition = 4 };
+    Vec<u8> group_flags_;
+    bool group_has(usize open, u8 flag) const {
+        usize i = open - user_start_;
+        return i < group_flags_.size() && (group_flags_[i] & flag);
+    }
+    void parse_body_syntax();
+    Expr* prepared_return();
+    Expr* bind_body_expr(const BodyOp* ops, u8 root);
     __attribute__((noinline)) void mark_musttail_return(Expr* e, SrcLoc loc);
     struct ReturnSyntax {
         SrcLoc loc;

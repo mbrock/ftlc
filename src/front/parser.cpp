@@ -6,7 +6,81 @@
 
 namespace Ftl {
 
+void Parser::parse_body_syntax() {
+    // A range owns starts, not ends: a body straddling a boundary belongs
+    // to just one worker. Read tokens directly; even closer() can write links.
+    usize n = prog_end_ - user_start_;
+    if (jobs() < 2 || n < 2 * body_range) return;
+    body_ranges_.resize((n + body_range - 1) / body_range);
+    group_flags_.resize(n);
+    const Token* tokens = toks_.data();
+    parallel_runs(n, body_range, n * work_ns, [&](usize index, usize lo, usize hi) {
+        BodyRange& out = body_ranges_[index];
+        // Parse nested blocks, conditions and argument lists once, before
+        // any instantiation. Only publish negative facts about complete
+        // groups. Unmatched ends and synthetic tokens take the usual path.
+        Vec<usize> stack;
+        usize coroutine = 0, pack = 0, init = 0;
+        for (usize i = user_start_ + lo; i < user_start_ + hi; ++i) {
+            const Token& t = tokens[i];
+            if (t.kind == Tok::Ident) {
+                if (has_coro_ && (t.sym == sym_co_await_ || t.sym == sym_co_yield_ || t.sym == sym_co_return_))
+                    coroutine = i;
+                continue;
+            }
+            if (t.kind == Tok::Ellipsis) pack = i;
+            if (t.kind == Tok::Semi || t.kind == Tok::Assign || t.kind == Tok::LBrace) init = i;
+            if (t.kind == Tok::Eof) stack.clear();
+            if (closes(t.kind) && !stack.empty()) {
+                usize open = take_back(stack);
+                if (u8(tokens[open].kind) + 1 != u8(t.kind)) stack.clear();
+                else if (t.kind == Tok::RBrace && coroutine <= open) group_flags_[open - user_start_] = NoCoroutine;
+                else if (t.kind == Tok::RParen)
+                    group_flags_[open - user_start_] = (pack <= open ? NoPack : 0) | (init <= open ? SimpleCondition : 0);
+            }
+            if (opens(t.kind)) stack.push_back(i);
+            if (t.kind != Tok::LBrace || i + 4 >= prog_end_ || tokens[i + 1].kind != Tok::KwReturn) continue;
+            // Bound speculative work and recursion. Leave ambiguous '<',
+            // casts, calls and declarations to the context-sensitive parser.
+            usize start = i + 2, end = min(prog_end_, start + 64);
+            BodyOp ops[64];
+            u8 at = 0;
+            auto kind = [&] { return start + at < end ? tokens[start + at].kind : Tok::Eof; };
+            auto parse = [&](auto& self, int minimum) -> int {
+                Tok k = kind();
+                if (k != Tok::Ident && k != Tok::IntLit && k != Tok::CharLit && k != Tok::FloatLit
+                    && k != Tok::KwTrue && k != Tok::KwFalse && k != Tok::KwNullptr) return -1;
+                int lhs = at;
+                ops[at++] = {k, {}, 0, 0};
+                while (kind() == Tok::Dot || kind() == Tok::Arrow) {
+                    Tok member = kind();
+                    ops[at++] = {member, {}, 0, 0};
+                    if (kind() != Tok::Ident) return -1;
+                    ops[at++] = {Tok::Ident, {}, 0, 0};
+                }
+                for (;;) {
+                    Tok op = kind();
+                    ExprKind binary;
+                    int p = precedence(op, binary);
+                    if (p < minimum || op == Tok::Lt) return lhs;
+                    u8 root = at++;
+                    int rhs = self(self, p + 1);
+                    if (rhs < 0) return -1;
+                    ops[root] = {op, binary, u8(lhs), u8(rhs)};
+                    lhs = root;
+                }
+            };
+            int root = parse(parse, 0);
+            if (root < 0 || kind() != Tok::Semi || start + at + 1 >= prog_end_
+                || tokens[start + at + 1].kind != Tok::RBrace) continue;
+            out.bodies.push_back({u32(start), u32(out.ops.size()), at, u8(root)});
+            out.ops.insert(out.ops.end(), ops, ops + at);
+        }
+    });
+}
+
 Program Parser::run() {
+    if (cxx()) parse_body_syntax();
     if (has_exc_) init_exceptions();
     install_diag_context();
     // C records callback IDs and queues address-taken bodies in each unit.
