@@ -260,6 +260,11 @@ Program Parser::run() {
     prog_.fn_ids = first_func_id + i64(func_by_id_.size()) - 1;
     prog_.first_fn_id = first_func_id;
     prog_.fn_by_id = func_by_id_;
+    // An initializer can take a callback's address without calling it in
+    // this unit. Include that dependency in the object's link summary.
+    if (!Plugin::whole_program)
+        for (Func* f : func_by_id_)
+            if (!f->runtime && !f->body) f->referenced = true;
     return std::move(prog_);
 }
 
