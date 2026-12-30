@@ -281,7 +281,6 @@ struct TemplateDef : TemplateDecl {
         bool ok;
         u8 why_kind;
         usize why_param, why_pos;
-        Type* why_a;
     };
     LazyStringMap<SatMemo> sat_memo;
     LazyStringMap<Func*> func_inst;

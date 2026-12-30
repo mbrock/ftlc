@@ -8694,20 +8694,34 @@ bool Parser::check_constraints_impl(TemplateDef* td, const Vec<TArg>& args, Dedu
     auto replay = [&](const TemplateDef::SatMemo& m) {
         if (m.ok || !why) return;
         why->kind = static_cast<DeduceWhy::Kind>(m.why_kind), why->pos = m.why_pos;
-        if (m.why_kind == DeduceWhy::Constraint) why->param = m.why_param, why->a = m.why_a;
+        if (m.why_kind == DeduceWhy::Constraint) why->param = m.why_param, why->a = args[m.why_param].ty;
     };
     Override pattern(in_pattern_, in_pattern_ && any_dependent(args));
     String key;
     bool keep = sat_memo_key(args, key);
+    Func* fn = fn_;
+    usize locals_before = fn ? fn->locals.size() : 0;
+    auto evaluate = [&](DeduceWhy& w) {
+        bool ok = check_constraints_uncached(td, args, &w);
+        // softly() restores cleanup stacks, but new_temp also appends to the
+        // caller's locals. Discard only probe temporaries. Instantiation can
+        // emit real initialization code into global_init_ during a probe.
+        if (keep && fn && fn == fn_ && fn != global_init_ && fn->locals.size() > locals_before) {
+            for (usize i = locals_before; i < fn->locals.size(); ++i)
+                if (!fn->locals[i]->is_temp) return ok;
+            fn->locals.resize(locals_before);
+        }
+        return ok;
+    };
     if (keep)
         if (auto it = td->sat_memo.find(key); it != td->sat_memo.end()) {
             TemplateDef::SatMemo m = it->second;
             if (verify_memos()) [[unlikely]] {
                 DeduceWhy w;
                 CeLast last = ce_last_;
-                bool ok = check_constraints_uncached(td, args, &w);
+                bool ok = evaluate(w);
                 ce_last_ = last;
-                if (ok != m.ok || (!ok && (w.kind != m.why_kind || w.pos != m.why_pos)))
+                if (ok != m.ok || (!ok && (w.kind != m.why_kind || w.pos != m.why_pos || w.param != m.why_param)))
                     fatal(peek().loc(), "internal: stale constraint satisfaction memo");
             }
             replay(m);
@@ -8715,11 +8729,9 @@ bool Parser::check_constraints_impl(TemplateDef* td, const Vec<TArg>& args, Dedu
         }
     u32 access_before = access_asked_;
     int diags_before = diag_errors() + diag_warnings();
-    Func* fn = fn_;
-    usize locals_before = fn ? fn->locals.size() : 0;
     DeduceWhy w;
-    bool ok = check_constraints_uncached(td, args, &w);
-    TemplateDef::SatMemo m{ok, u8(w.kind), w.param, w.pos, w.a};
+    bool ok = evaluate(w);
+    TemplateDef::SatMemo m{ok, u8(w.kind), w.param, w.pos};
     if (keep && access_asked_ == access_before && diag_errors() + diag_warnings() == diags_before
         && fn == fn_ && (fn ? fn->locals.size() : 0) == locals_before)
         td->sat_memo.emplace(std::move(key), m);
