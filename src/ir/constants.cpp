@@ -502,6 +502,7 @@ void fold_unwritten_globals(Module& m) {
     for (usize g = 0; g < n; ++g) {
         const auto& name = m.globals[g].name;
         if (name == "environ" || name == "__ftl_envp" || name == "__ftl_tls_info") written[g] = taken[g] = 1;
+        if (glibc_bridge && name == "__ftl_glibc_bridge_dlsym") written[g] = taken[g] = 1;
         if (m.globals[g].readonly) written[g] = 0;
         if (m.globals[g].tls) taken[g] = 1;
     }
@@ -1268,7 +1269,7 @@ bool fold_counting_loops(Function& f) {
         struct Rec {
             Inst *p, *a, *c, *cond;
             Op op;
-            bool on_true;
+            bool on_true, int_addr;
         };
         auto invariant = [&](this auto& self, const Inst* x, int depth = 8) -> bool {
             if (x->is_const() || x->block != b) return true;
@@ -1305,7 +1306,7 @@ bool fold_counting_loops(Function& f) {
             if (index_step(delta)) {
                 if (r.cond || delta->ty != p->ty) return false;
             } else if (!invariant(delta)) return false;
-            r.op = u->op, r.c = delta;
+            r.op = u->op, r.c = delta, r.int_addr = u->int_addr;
             return true;
         };
         auto recurrence = [&](Inst* v, Rec& r) {
@@ -1314,7 +1315,7 @@ bool fold_counting_loops(Function& f) {
             if (!p || p->op != Op::Phi || p->block != b || (p->ty != Ty::I32 && p->ty != Ty::I64) || p->ops.size() != 2)
                 return false;
             Inst* a = p->ops[back];
-            r = {p, a, nullptr, nullptr, Op::Add, false};
+            r = {p, a, nullptr, nullptr, Op::Add, false, false};
             if (a->op == Op::Select) {
                 if (a->block != b || !invariant(a->ops[0])) return false;
                 r.cond = a->ops[0];
@@ -1408,7 +1409,9 @@ bool fold_counting_loops(Function& f) {
                 total = ib.make(Op::Mul, t, {kx, c});
             }
             Inst* last = ib.make(r.op, t, {r.p->ops[1 - back], total});
+            last->int_addr = r.int_addr;
             exit_value.emplace_back(v, v != r.p ? last : ib.make(r.op == Op::Add ? Op::Sub : Op::Add, t, {last, c}));
+            exit_value.back().second->int_addr = r.int_addr;
         }
         for (Block* o : f.blocks) {
             if (o == b) continue;

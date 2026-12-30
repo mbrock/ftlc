@@ -463,7 +463,8 @@ struct Var {
     static constexpr u8 stolen = 2;
     bool in_return_slot = false;
     u8 header_static = 0;
-    bool header_code_use = false;
+    bool header_code_use : 1 = false;
+    bool own_name : 1 = false;
     bool spec_def = false;
     bool unused_cand = false;
     SrcLoc loc;
@@ -684,6 +685,7 @@ struct Func {
     bool on_placeholders : 1 = false, spec_declared : 1 = false, ce_plain : 1 = false;
     bool is_noexcept : 1 = false, strict_noexcept : 1 = false, noexcept_false : 1 = false;
     bool queued : 1 = false, body_use : 1 = false, declared_inline : 1 = false, inline_out_of_class : 1 = false;
+    bool inline_friend : 1 = false;
     bool in_class : 1 = false, dispatcher : 1 = false, fp_thunk : 1 = false, vol_locals : 1 = false;
     bool uses_alloca : 1 = false, always_inline : 1 = false, conv_by_name : 1 = false, is_friend : 1 = false;
     bool has_packs : 1 = false, rt_vol : 1 = false, wrapper_dispatch : 1 = false, ce_memo_yes : 1 = false, ce_memo_no : 1 = false;
@@ -803,6 +805,7 @@ struct Program {
     Func* main = nullptr;
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
+    Vec<Pair<Func*, Func*>> callbacks;
 
     Var* exc_active = nullptr;
     Var* exc_parked = nullptr;

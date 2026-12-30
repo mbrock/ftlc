@@ -217,6 +217,10 @@ bool Parser::std_alias(u32 alias, bool block) {
     if (peek(k).kind != Tok::Ident || peek(k).sym != S_std || peek(k + 1).kind != Tok::Semi) return false;
     pos_ += k + 2;
     if (!in_runtime()) std_prefix_state_ = 1;
+    if (!block && cur_ns_) {
+        nss_.push_back({alias, cur_ns_, false, false, {}, {}, toks_[pos_ - 1].loc(), SIZE_MAX});
+        declare(alias, EntryKind::Namespace, arena().make<u8>(), i64(nss_.size() - 1), toks_[pos_ - 1].loc());
+    }
     int d = 0;
     bool scoped = block || cur_ns_ != 0;
     for (usize i = pos_; i + 1 < toks_.size(); ++i) {
@@ -721,7 +725,7 @@ const Entry* Parser::lookup_ns(const Vec<Entry>& st, u32 sym, bool* local, const
             continue;
         if (view_filter_ && !x.rt && anon_ns_hides(x.ns)) [[unlikely]]
             continue;
-        if (&x == skip) continue;
+        if (skip && (&x == skip || fn_name_hidden(sym, x))) continue;
         int r = x.rt && !ns_effective(x.ns) ? lib_rank(sym) : ns_rank(x.ns);
         if (!x.rt && in_runtime() && r >= 0) r += 1 << 20;
         bool over_member = best && best->member && !x.member && !x.rt;
@@ -739,9 +743,12 @@ const Entry* Parser::lookup_ns(const Vec<Entry>& st, u32 sym, bool* local, const
         && !best->rt && ns_view_hides(u64(best->value)))
         if (const Entry* other = lookup_ns(st, sym, nullptr, best)) return other;
     if (view_filter_ && !skip && best && st.size() > 1 && (best->kind == EntryKind::Func || best->kind == EntryKind::Template)
-        && fn_name_hidden(sym, *best)) [[unlikely]]
+        && fn_name_hidden(sym, *best)) [[unlikely]] {
         for (const Entry& x : st)
             if (x.kind == EntryKind::Type && x.depth == 0 && x.ns == best->ns && !x.rt && !view_hides(x.p)) return &x;
+        if (const Entry* other = lookup_ns(st, sym, nullptr, best); other && (fn_ || best->ns != cur_ns_ || other->ns == cur_ns_))
+            return other;
+    }
     return best;
 }
 
@@ -944,11 +951,12 @@ bool Parser::class_scoped(u32 sym, EntryKind kind, void* p) const {
 
 [[gnu::noinline]] void Parser::type_below_function(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc loc) {
     auto& stack = table_[sym];
-    if (!view_filter_ || depth() != 0 || class_body_depth_ || in_runtime() || !static_cast<Type*>(p)->is_struct()
+    if (!view_filter_ || depth() != 0 || class_body_depth_ || in_runtime()
         || any_of(stack, [&](const Entry& x) { return x.kind == EntryKind::Type && x.p == p; }))
         return;
     tu_view_decls_[p].push_back({static_cast<u32>(tu_count_), read_of_line(loc.line ? loc.line : peek().loc().line)});
     stack.insert(stack.end() - 1, {kind, 0, p, value, false, cur_ns_});
+    if (SrcLoc at = loc.line ? loc : peek().loc(); in_tu_main(at)) tu_local(sym, p, at);
     scopes_[0].push_back(sym);
 }
 
@@ -957,6 +965,10 @@ void Parser::declare_checked(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc
         note_decl(sym, kind, p, loc);
     if (kind == EntryKind::Func || kind == EntryKind::Template) note_overload_decl(sym);
     if (sym >= table_.size()) table_.resize(sym + 64);
+    if (is_concept_sym(sym) && depth() == 0 && class_body_depth_ == 0 && !in_runtime()) [[unlikely]]
+        for (const ConceptDef* c = concept_defs_.find(sym)->second; c; c = c->other)
+            if (c->ns == cur_ns_ && c->unit == tu_count_ && c->expr_pos >= user_start_)
+                fatal(loc, "redefinition of concept '{}' as a different kind of entity", interner().name(sym));
     forget_lookup(sym);
     auto& stack = table_[sym];
     if ((force_global_ || (sym == lazy_decl_sym_ && lazy_decl_sym_)) && depth() > 0) {
@@ -1013,6 +1025,7 @@ void Parser::declare_checked(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc
         && stack.back().kind == EntryKind::Var
         && (in_tu_main(loc.line ? loc : peek().loc())
             || (tu_main_lines_ && header_static_again(&stack.back(), loc.line ? loc : peek().loc())));
+    no_conflict |= kind == EntryKind::Var && !decl_internal_ && !stack.empty() && header_static_unseen(&stack.back());
     if (!stack.empty() && stack.back().depth == depth() && kind != EntryKind::Func
         && stack.back().kind != EntryKind::Func && !shadows_runtime && kind != EntryKind::Namespace
         && (cxx() || stack.back().kind != EntryKind::Namespace)
@@ -1063,9 +1076,11 @@ void Parser::declare_checked(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc
         tu_view_decls_[p].push_back({static_cast<u32>(tu_count_), read_of_line(loc.line ? loc.line : peek().loc().line)});
     if (tu_main_lines_ && depth() == 0 && class_body_depth_ == 0) {
         SrcLoc at = loc.line ? loc : peek().loc();
+        bool header_static = false;
         if ((kind != EntryKind::Namespace || p) && in_tu_main(at)
             && ((kind != EntryKind::Func && kind != EntryKind::Var) || decl_internal_)) {
             tu_local(sym, p, at);
+            header_static = kind == EntryKind::Var && cxx() && !bringing_ && in_group_header(at);
             if (Type* ty = cxx() ? nullptr : kind == EntryKind::Type ? static_cast<Type*>(p)
                                    : kind == EntryKind::Var ? static_cast<Var*>(p)->ty
                                    : kind == EntryKind::Func ? static_cast<Func*>(p)->ty : nullptr)
@@ -1074,15 +1089,18 @@ void Parser::declare_checked(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc
             if (!cxx() && kind == EntryKind::EnumConst)
                 if (auto [v, fresh] = tu_prev_consts_.try_emplace(sym, value); !fresh && v->second != value)
                     tu_distinct_typedefs_.insert(sym);
-        } else if (kind == EntryKind::Var && !in_runtime() && (decl_internal_ || (cur_ns_ && nss_[cur_ns_].sym == 0))) {
+        } else if (kind == EntryKind::Var && !in_runtime() && !bringing_
+                   && (decl_internal_ || (cur_ns_ && nss_[cur_ns_].sym == 0)))
+            header_static = true;
+        else if (kind == EntryKind::Var && !in_runtime() && !bringing_ && !user_extern_c_ && !in_group_header(at))
+            unit_edit(UnitEdit::Var, sym, p, cur_ns_, at);
+        if (header_static) {
             header_statics_.push_back({sym, static_cast<Var*>(p)}), static_cast<Var*>(p)->header_static = 1;
             if (Var* o = !stack.empty() && stack.back().depth == 0 && stack.back().ns == cur_ns_
                         && stack.back().kind == EntryKind::Var ? static_cast<Var*>(stack.back().p) : nullptr;
                 o && o->header_static)
                 o->header_static = static_cast<Var*>(p)->header_static = 2;
         }
-        else if (kind == EntryKind::Var && !in_runtime() && !bringing_ && !user_extern_c_ && !in_group_header(at))
-            unit_edit(UnitEdit::Var, sym, p, cur_ns_, at);
     }
     stack.push_back(
         {kind, depth(), p, value, in_runtime(), cur_ns_,
