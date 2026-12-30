@@ -547,8 +547,8 @@ struct array {
   typedef const T* const_pointer;
   typedef T* iterator;
   typedef const T* const_iterator;
-  typedef __ftl_rev<T> reverse_iterator;
-  typedef __ftl_rev<const T> const_reverse_iterator;
+  using reverse_iterator = std::reverse_iterator<iterator>;
+  using const_reverse_iterator = std::reverse_iterator<const_iterator>;
   T __a[N];
   T& operator[](long i) { return __a[(__builtin_ftl_hardened() ? __ftl_hard_index((long)i, (long)N) : (long)i)]; }
   const T& operator[](long i) const { return __a[(__builtin_ftl_hardened() ? __ftl_hard_index((long)i, (long)N) : (long)i)]; }

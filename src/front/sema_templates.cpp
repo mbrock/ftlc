@@ -5257,7 +5257,7 @@ Type* Parser::instantiate_class(TemplateDef* td, Vec<TArg> args) {
         return r;
     }();
     if (td->runtime && (!lazy_insts_.empty() || !nested_pending_.empty()) && !lazy_args.contains(td->name)
-        && !lib_instance_waits(td, args) && !(td->is_class && lazy_mark(td) == 2))
+        && !lib_instance_waits(td, args) && !(td->is_class && (lazy_mark(td) & LazyClass)))
         for (const TArg& a : args) {
             auto named = [](const Type* x) { return x && (x->kind == TypeKind::Ref || x->kind == TypeKind::Ptr) ? x->base : x; };
             const Type* t = named(a.ty);
@@ -5477,7 +5477,7 @@ Type* Parser::instantiate_class_new(TemplateDef* td, Vec<TArg>& args, String& ke
         for (const TArg& a : args)
             if (a.ty && a.ty->is_class() && a.ty->sd && !a.ty->sd->complete && !a.ty->sd->lazy) grows = true;
     bool on_demand = !grows && (((decl_types_lazy_ || decl_ptr_lazy_) && !td->runtime) || lib_instance_waits(td, args)
-                                || (td->runtime && td->is_class && !defining_.empty() && lazy_mark(td) == 2)
+                                || (td->runtime && td->is_class && !defining_.empty() && (lazy_mark(td) & LazyClass))
                                 || (td->runtime && td->is_class && !in_runtime() && empty_pack_only(args)));
     if (on_demand && owner == defining_.size()) grows = true;
     Type* st = nullptr;
@@ -6285,11 +6285,15 @@ void Parser::flush_lazy(StructDef* owner) {
 
 int Parser::lazy_mark(TemplateDef* td) {
     if (td->lazy_marked < 0) {
+        // A forward declaration has no body to inspect yet.
+        if (td->class_fwd) return 0;
         usize k = td->pos + 2;
         while (toks_[k].kind != Tok::LBrace && toks_[k].kind != Tok::Semi && toks_[k].kind != Tok::Eof) ++k;
         bool named = toks_[k].kind == Tok::LBrace && toks_[k + 1].kind == Tok::KwUsing && toks_[k + 2].kind == Tok::Ident;
         StringView n = named ? interner().name(toks_[k + 2].sym) : StringView{};
-        td->lazy_marked = n == "__ftl_lazy_members" ? 1 : n == "__ftl_lazy_class" ? 2 : 0;
+        td->lazy_marked = n == "__ftl_lazy_members" ? LazyMethods
+                        : n == "__ftl_lazy_class" ? LazyClass | LazyMethods
+                        : n == "__ftl_lazy_class_only" ? LazyClass : 0;
     }
     return td->lazy_marked;
 }
@@ -6313,7 +6317,7 @@ void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
         bind_params(td->def->outer->params, td->owner->sd->bindings);
     bind_template_params(sd->bindings);
     declare(td->name, EntryKind::Type, st, 0, {});
-    if (td->runtime && lazy_members_marked(ps ? ps : td)) {
+    if (td->runtime && (lazy_mark(ps ? ps : td) & LazyMethods)) {
         sd->vec_members = is_hook(td->name, HookId::lib_vec_members);
         sd->lazy_members = arena().make<LazyMembers>();
     }
