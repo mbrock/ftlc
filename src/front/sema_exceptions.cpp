@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #include "front/parser_impl.h"
+#include "support/parallel.h"
 
 namespace Ftl {
 namespace {
@@ -512,9 +513,9 @@ static bool calls_nothing(const Expr* e) { return !e || (e->kind <= ExprKind::Fu
 static void collect_calls(Expr* e, Vec<Func*>& out, const ThrowFilter& tf) {
     for (; e; e = e->a) {
         if (e->kind == ExprKind::Call) {
-            if (tf.terminate && e->fn == tf.point && e->ival > 0 && !(*tf.catchable)[e->ival])
-                e->fn = tf.terminate, tf.rewritten->push_back(e);
             Func* f = e->fn;
+            if (tf.terminate && f == tf.point && e->ival > 0 && !(*tf.catchable)[e->ival])
+                f = tf.terminate, tf.rewritten->push_back(e);
             while (f->link) f = f->link;
             out.push_back(f);
         } else {
@@ -652,7 +653,7 @@ void Parser::finish_exceptions() {
             catchable[a + 1] =
                 any_of(caught_types_, [&](int c) { return catches(a, usize(c) - 1); });
         }
-        tf = {throw_point_, prog_.uncaught, &catchable, &rewritten};
+        tf = {throw_point_, prog_.uncaught, &catchable};
     }
     if (has_coro_) {
         u32 co_destroy = interner().intern("__ftl_co_destroy");
@@ -664,16 +665,34 @@ void Parser::finish_exceptions() {
     for (Func* f : asm_calls_out_) f->may_throw |= !f->is_noexcept;
     Vec<Pair<Func*, Vec<Func*>>> graph;
     Vec<Pair<u32, Vec<TryCalls>>> tries;
-    auto collect = [&](u32 i, const ThrowFilter& filter) {
-        Vec<TryCalls> t;
-        collect_calls(graph[i].first->body, graph[i].second, filter, has_coro_ ? nullptr : &t);
-        if (!t.empty()) tries.push_back({i, std::move(t)});
-    };
     for (Func* f : prog_.funcs)
-        if (f->body && !f->may_throw) {
-            graph.push_back({f, {}});
-            collect(u32(graph.size() - 1), tf);
+        if (f->body && !f->may_throw) graph.push_back({f, {}});
+    // Bodies can share expressions. Read them in parallel, but commit throw
+    // rewrites only after the caller graph rules out a noexcept barrier.
+    auto collect = [&](ThrowFilter filter) {
+        constexpr usize batch = 32;
+        struct Batch {
+            Vec<Pair<u32, Vec<TryCalls>>> tries;
+            Vec<Expr*> rewrites;
+        };
+        Vec<Batch> results((graph.size() + batch - 1) / batch);
+        parallel_runs(graph.size(), batch, graph.size() * work_ns, [&](usize k, usize from, usize to) {
+            ThrowFilter local = filter;
+            local.rewritten = &results[k].rewrites;
+            for (usize i = from; i < to; ++i) {
+                Vec<TryCalls> t;
+                auto& [f, calls] = graph[i];
+                calls.clear();
+                collect_calls(f->body, calls, local, has_coro_ ? nullptr : &t);
+                if (!t.empty()) results[k].tries.push_back({u32(i), std::move(t)});
+            }
+        });
+        for (Batch& b : results) {
+            for (auto& t : b.tries) tries.push_back(std::move(t));
+            for (Expr* e : b.rewrites) rewritten.push_back(e);
         }
+    };
+    collect(tf);
     UnorderedMap<Func*, Vec<u32>> callers;
     auto add_callers = [&](u32 i) {
         for (Func* c : graph[i].second)
@@ -695,15 +714,13 @@ void Parser::finish_exceptions() {
                     if (seen.insert(graph[i].first).second) work.push_back(graph[i].first);
         }
         if (barrier) {
-            for (Expr* e : rewritten) e->fn = throw_point_;
             prog_.has_handlers = true;
             callers.clear();
             tries.clear();
-            for (u32 i = 0; i < graph.size(); ++i) {
-                graph[i].second.clear();
-                collect(i, ThrowFilter{});
-                add_callers(i);
-            }
+            collect(ThrowFilter{});
+            for (u32 i = 0; i < graph.size(); ++i) add_callers(i);
+        } else {
+            for (Expr* e : rewritten) e->fn = tf.terminate;
         }
     }
     auto spread = [&](bool Func::*flag, auto seed, auto stop) {
