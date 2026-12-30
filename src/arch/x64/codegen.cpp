@@ -348,7 +348,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     FuncGen(Function& f, const Module& m, FuncCode& out, const CodegenOptions& o)
         : FuncAlloc(f, o.optimize), mod_(m), out_(out), a_(out.a), avx_(own(f, o.isa & Avx, Avx)), avx2_(own(f, m.avx2, Avx2)),
           bmi_(own(f, o.isa & Bmi, Bmi)), bmi2_(own(f, o.isa & Bmi2, Bmi2)), lzcnt_(own(f, o.isa & Lzcnt, Lzcnt)), keep_fp_(o.frame_pointer),
-          dbg_(o.debug), pie_(o.pie), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
+          dbg_(o.debug), pie_(o.pie), native_object_(o.native_object), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
         region_avoid_ = RegMask{1} << R11;
         spares([](auto&... c) { borrow_bundle(c...); });
     }
@@ -405,7 +405,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool ai_tried_ = false;
     bool bmi_, bmi2_, lzcnt_, keep_fp_;
     bool dbg_;
-    bool pie_;
+    bool pie_, native_object_;
     Vec<Reg> param_reg_;
     int ssp_level_;
     Function* ssp_fail_;
@@ -898,7 +898,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         place_call_hi_insts(f_);
         if (opt_) split_lea_multiplies();
         if (opt_) sink_wide_consts();
-        if (opt_ && pie_) share_symbol_bases();
+        if (opt_ && pie_ && !native_object_) share_symbol_bases();
         usize n = usize(f_.next_id);
         skip_.assign(n, Fold::None);
         carry_fused_.assign(n, 0);
@@ -9351,7 +9351,7 @@ void Executable::write(const char* path) {
     img.a.code.reserve(code);
     prefault(img.a.code.data() + img.a.code.size(), img.a.code.capacity() - img.a.code.size());
     img.link.relocs.reserve(relocs);
-    emit_start(img, m, opts_.stack_protector != 0);
+    if (!opts_.native_object) emit_start(img, m, opts_.stack_protector != 0);
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
     if (opts_.debug) {
@@ -9374,9 +9374,10 @@ void Executable::write(const char* path) {
 #if defined(FTL_OS_WINDOWS)
     append_host_thunks(img, m);
 #endif
-    if (img.link.pie) emit_relocate(img);
+    if (img.link.pie && !opts_.native_object) emit_relocate(img);
     img.link.code = img.a.code.data(), img.link.code_size = img.a.code.size();
-    write_executable(path, img.link, m);
+    if (opts_.native_object) write_object(path, img.link, m);
+    else write_executable(path, img.link, m);
 }
 
 }

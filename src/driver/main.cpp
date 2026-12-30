@@ -277,6 +277,7 @@ struct Options {
     bool dep_phony = false;
     u8 strict_ansi = 0;
     bool emit_ir = false;
+    bool native_object = false;
     bool time_phases = false;
     bool time_json = false;
     bool strict_std = false;
@@ -1106,6 +1107,9 @@ Options parse_args(int argc, char** argv) {
             else if (l == "assembler-with-cpp") o.lang = Options::Lang::AsmCpp;
             else option_error("'-x %s': expected c, c++, assembler or assembler-with-cpp", l.c_str());
         } else if (a == "--emit-ir") o.emit_ir = true;
+#if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
+        else if (a == "--native-object") o.native_object = o.link.pie = true;
+#endif
         else if (a.starts_with("-I") && (a.size() > 2 || i + 1 < argc))
             o.include_dirs.push_back(a.size() > 2 ? a.substr(2) : String(argv[++i]));
         else if (a.starts_with("--embed-dir=") || a.starts_with("--embed-directory=")
@@ -3520,12 +3524,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
     co.pie = opt.link.pie;
+    co.native_object = opt.native_object;
     Backend::Executable exe(co);
     bool inline_notes = opt.opt_level > 0 && warn_on(Warn::Perf);
     if (inline_notes) IR::collect_inline_notes(true);
     bool facts = !opt.facts.empty() && !opt.emit_ir;
     static Backend::FuncMemo memo;
-    if (Ftl::target_is_x64 && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
+    if (Ftl::target_is_x64 && !opt.native_object && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
         && !co.symbols && !debug_env().syms) {
 #if defined(FTL_ARCH_X64)
         exe.copies = true;
@@ -3551,7 +3556,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (diag_errors()) diag_finish();
     if (!undefined_uses.empty()) {
         erase_if(undefined_uses, [](const IR::UndefinedUse& u) { return !u.irf->undefined_called; });
-        if (!undefined_uses.empty() && !opt.assembly) {
+        if (!undefined_uses.empty() && !opt.assembly && !opt.native_object) {
             link_again(prog, undefined_uses);
             IR::report_undefined(prog, undefined_uses, lo.units);
         }
@@ -3742,7 +3747,7 @@ StringView uncached_variable() {
 
 bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache::Config& cfg, Ftl::Hash128& key,
                Ftl::Hash128& pack) {
-    if (opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
+    if (opt.emit_ir || opt.native_object || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
         || opt.time_json || opt.plugin_trace || !opt.facts.empty()
         || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty()
         || opt.fix != Ftl::FixMode::Off)

@@ -18,6 +18,7 @@ struct CodegenOptions {
     bool frame_pointer = false;
     bool cxx = true;
     bool symbols = false;
+    bool native_object = false;
     int stack_protector = 0;
     IR::Function* stack_chk_fail = nullptr;
 };
@@ -195,6 +196,7 @@ struct StartFixups {
 };
 StartFixups start_fixups(const LinkImage& img, const IR::Module& m);
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
+void write_object(const char* path, LinkImage& img, IR::Module& m);
 
 String object_file(const String& payload);
 StringView object_unit_section(StringView o);

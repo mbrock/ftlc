@@ -565,6 +565,250 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 #endif
 }
 
+void write_object(const char* path, LinkImage& img, IR::Module& m) {
+    Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
+    mark_live(img, m, glob_live, str_live);
+
+    enum : u16 {
+        SecNull = 0, SecText = 1, SecRo = 2, SecRelro = 3, SecData = 4, SecBss = 5,
+        SecStack = 6, SecRelaText = 7, SecRelaRelro = 8, SecRelaData = 9,
+        SecSymtab = 10, SecStrtab = 11, SecShstrtab = 12, SecCount = 13
+    };
+
+    Vec<u16> glob_sec(m.globals.size(), SecNull);
+    Vec<u64> glob_off(m.globals.size(), 0), str_off(m.strings.size(), 0);
+    Vec<u8> ro, relro, data;
+    u64 ro_align = 16, relro_align = 16, data_align = 16, bss_align = 16, bss_size = 0;
+
+    UnorderedMap<StringView, u64> pooled;
+    for (usize i = 0; i < m.strings.size(); ++i) {
+        if (!str_live[i]) continue;
+        auto [it, fresh] = pooled.emplace(StringView(m.strings[i]), u64(ro.size()));
+        str_off[i] = it->second;
+        if (!fresh) continue;
+        ro.insert(ro.end(), m.strings[i].begin(), m.strings[i].end());
+        ro.push_back(0);
+    }
+
+    Vec<u8> is_const_pool(m.globals.size(), 0);
+    for (i32 g : m.const_pool) is_const_pool[g] = 1;
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        const Global& g = m.globals[i];
+        if (!glob_live[i]) continue;
+        if (g.tls) fatal("write_object: unexpected thread-local global '{}'", g.name);
+        u64 al = max<u64>(g.align, 1);
+        if (g.zero) {
+            bss_align = max(bss_align, al);
+            bss_size = (bss_size + al - 1) & ~(al - 1);
+            glob_sec[i] = SecBss;
+            glob_off[i] = bss_size;
+            bss_size += g.size;
+        } else if (is_const_pool[i] || (g.readonly && g.relocs.empty())) {
+            ro_align = max(ro_align, al);
+            while (ro.size() % al) ro.push_back(0);
+            glob_sec[i] = SecRo;
+            glob_off[i] = ro.size();
+            ro.insert(ro.end(), g.data.begin(), g.data.end());
+        } else if (g.readonly) {
+            relro_align = max(relro_align, al);
+            while (relro.size() % al) relro.push_back(0);
+            glob_sec[i] = SecRelro;
+            glob_off[i] = relro.size();
+            relro.insert(relro.end(), g.data.begin(), g.data.end());
+        } else {
+            data_align = max(data_align, al);
+            while (data.size() % al) data.push_back(0);
+            glob_sec[i] = SecData;
+            glob_off[i] = data.size();
+            data.insert(data.end(), g.data.begin(), g.data.end());
+        }
+    }
+
+    struct Rela { u64 off, info; i64 addend; };
+    Vec<Rela> rela_text, rela_relro, rela_data;
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        const Global& g = m.globals[i];
+        if (g.zero || !glob_live[i]) continue;
+        Vec<Rela>& target = glob_sec[i] == SecRelro ? rela_relro : rela_data;
+        if (glob_sec[i] == SecRo && !g.relocs.empty())
+            fatal("write_object: relocation in read-only global '{}'", g.name);
+        for (const auto& r : g.relocs) {
+            u16 sym = r.global_index >= 0 ? glob_sec[r.global_index] : SecRo;
+            i64 add = i64(r.global_index >= 0 ? glob_off[r.global_index] : str_off[r.string_index]) + r.addend;
+            target.push_back({glob_off[i] + r.offset, (u64(sym) << 32) | 1u, add});
+        }
+    }
+
+    Vec<Pair<usize, Function*>> fs;
+    for (Function* f : m.funcs)
+        if (f->text_pos >= 0) fs.push_back({usize(f->text_pos), f});
+    stable_sort(fs, [](auto& a, auto& b) { return a.first < b.first; });
+
+    String strtab(1, '\0');
+    auto add_str = [&](StringView s) {
+        u32 at = u32(strtab.size());
+        strtab.append(s.data(), s.size());
+        strtab += '\0';
+        return at;
+    };
+    struct Sym { u32 name; u8 info, other; u16 shndx; u64 value, size; };
+    Vec<Sym> syms;
+    syms.push_back({0, 0, 0, 0, 0, 0});
+    for (u16 sec : {SecText, SecRo, SecRelro, SecData, SecBss})
+        syms.push_back({0, 0x03, 0, sec, 0, 0});
+    u64 main_size = 0;
+    for (usize k = 0; k < fs.size(); ++k) {
+        u64 sz = (k + 1 < fs.size() ? fs[k + 1].first : img.code_size) - fs[k].first;
+        if (fs[k].second == m.main) { main_size = sz; continue; }
+        syms.push_back({add_str(fs[k].second->name), 0x02, 0, SecText, u64(fs[k].first), sz});
+    }
+    u32 first_global = u32(syms.size());
+    if (!m.main || m.main->text_pos < 0) fatal("write_object: missing entry function");
+    syms.push_back({add_str(m.main->name), 0x12, 0, SecText, u64(m.main->text_pos), main_size});
+
+    UnorderedMap<const Function*, u32> ext_sym;
+    for (const Reloc& r : img.relocs) {
+        if (r.kind == RelocKind::CallRel32 && r.func->text_pos < 0 && r.func->undefined) {
+            auto [it, fresh] = ext_sym.try_emplace(r.func, u32(syms.size()));
+            if (fresh) syms.push_back({add_str(r.func->name), 0x10, 0, 0, 0, 0});
+        }
+    }
+
+    auto patch32 = [&](u32 at, u32 v) { std::memcpy(img.code + at, &v, 4); };
+    auto patch_i32 = [&](u32 at, i64 v, const char* what) {
+        if (v != i32(v)) fatal("{} too large for 32-bit addressing", what);
+        patch32(at, u32(v));
+    };
+    for (const Reloc& r : img.relocs) {
+        switch (r.kind) {
+            case RelocKind::CallRel32:
+                if (r.func->text_pos >= 0) {
+                    patch_i32(r.at, r.func->text_pos - i64(r.at + 4), "text");
+                } else if (r.func->undefined) {
+                    patch32(r.at, 0);
+                    rela_text.push_back({r.at, (u64(ext_sym.at(r.func)) << 32) | 4u, -4});
+                } else {
+                    fatal("write_object: call to unemitted function '{}'", r.func->name);
+                }
+                break;
+            case RelocKind::CallRel32Off:
+                patch_i32(r.at, r.func->text_pos + r.addend - i64(r.at + 4), "text");
+                break;
+            case RelocKind::TableRel32:
+                patch_i32(r.at, r.func->table_pos - i64(r.at + 4), "text");
+                break;
+            case RelocKind::FuncTable64: {
+                if (r.func->text_pos < 0) fatal("write_object: table entry of unemitted function '{}'", r.func->name);
+                i64 v = r.func->text_pos - r.addend;
+                std::memcpy(img.code + r.at, &v, 8);
+                break;
+            }
+            case RelocKind::Rel32: {
+                u16 sym = r.is_string ? SecRo : glob_sec[r.index];
+                i64 add = i64(r.is_string ? str_off[r.index] : glob_off[r.index]) + r.addend - 4;
+                patch32(r.at, 0);
+                rela_text.push_back({r.at, (u64(sym) << 32) | 2u, add});
+                break;
+            }
+            default:
+                fatal("write_object: unsupported relocation kind {}", int(r.kind));
+        }
+    }
+
+    String shstr(1, '\0');
+    auto shname = [&](const char* s) {
+        u32 at = u32(shstr.size());
+        shstr += s;
+        shstr += '\0';
+        return at;
+    };
+    u32 sh_names[SecCount] = {
+        0,
+        shname(".text"), shname(".rodata"), shname(".data.rel.ro"), shname(".data"), shname(".bss"),
+        shname(".note.GNU-stack"), shname(".rela.text"), shname(".rela.data.rel.ro"), shname(".rela.data"),
+        shname(".symtab"), shname(".strtab"), shname(".shstrtab")
+    };
+
+    Vec<u8> out(64, 0);
+    auto align_out = [&](u64 a) { while (out.size() % a) out.push_back(0); };
+    auto append_bytes = [&](const void* p, usize n, u64 a) -> u64 {
+        align_out(a);
+        u64 off = out.size();
+        if (n) out.insert(out.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
+        return off;
+    };
+    auto append_relas = [&](const Vec<Rela>& rs) -> u64 {
+        align_out(8);
+        u64 off = out.size();
+        for (const Rela& r : rs) {
+            const u8* p = reinterpret_cast<const u8*>(&r);
+            out.insert(out.end(), p, p + 24);
+        }
+        return off;
+    };
+
+    u64 text_align = max<u64>(img.code_align, 16);
+    u64 off_text = append_bytes(img.code, img.code_size, text_align);
+    u64 off_ro = append_bytes(ro.data(), ro.size(), ro_align);
+    u64 off_relro = append_bytes(relro.data(), relro.size(), relro_align);
+    u64 off_data = append_bytes(data.data(), data.size(), data_align);
+    u64 off_rtext = append_relas(rela_text);
+    u64 off_rrelro = append_relas(rela_relro);
+    u64 off_rdata = append_relas(rela_data);
+    align_out(8);
+    u64 off_sym = out.size();
+    for (const Sym& s : syms) {
+        u8 buf[24];
+        std::memcpy(buf + 0, &s.name, 4);
+        buf[4] = s.info;
+        buf[5] = s.other;
+        std::memcpy(buf + 6, &s.shndx, 2);
+        std::memcpy(buf + 8, &s.value, 8);
+        std::memcpy(buf + 16, &s.size, 8);
+        out.insert(out.end(), buf, buf + 24);
+    }
+    u64 off_str = append_bytes(strtab.data(), strtab.size(), 1);
+    u64 off_shstr = append_bytes(shstr.data(), shstr.size(), 1);
+    align_out(8);
+    u64 shoff = out.size();
+
+    auto put_shdr = [&](u32 name, u32 type, u64 flags, u64 off, u64 size, u32 link, u32 info, u64 align, u64 entsz) {
+        u8 buf[64] = {};
+        std::memcpy(buf + 0, &name, 4);
+        std::memcpy(buf + 4, &type, 4);
+        std::memcpy(buf + 8, &flags, 8);
+        std::memcpy(buf + 24, &off, 8);
+        std::memcpy(buf + 32, &size, 8);
+        std::memcpy(buf + 40, &link, 4);
+        std::memcpy(buf + 44, &info, 4);
+        std::memcpy(buf + 48, &align, 8);
+        std::memcpy(buf + 56, &entsz, 8);
+        out.insert(out.end(), buf, buf + 64);
+    };
+    put_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0);
+    put_shdr(sh_names[SecText], 1, 6, off_text, img.code_size, 0, 0, text_align, 0);
+    put_shdr(sh_names[SecRo], 1, 2, off_ro, ro.size(), 0, 0, ro_align, 0);
+    put_shdr(sh_names[SecRelro], 1, 3, off_relro, relro.size(), 0, 0, relro_align, 0);
+    put_shdr(sh_names[SecData], 1, 3, off_data, data.size(), 0, 0, data_align, 0);
+    put_shdr(sh_names[SecBss], 8, 3, off_data + data.size(), bss_size, 0, 0, bss_align, 0);
+    put_shdr(sh_names[SecStack], 1, 0, off_data + data.size(), 0, 0, 0, 1, 0);
+    put_shdr(sh_names[SecRelaText], 4, 0x40, off_rtext, rela_text.size() * 24, SecSymtab, SecText, 8, 24);
+    put_shdr(sh_names[SecRelaRelro], 4, 0x40, off_rrelro, rela_relro.size() * 24, SecSymtab, SecRelro, 8, 24);
+    put_shdr(sh_names[SecRelaData], 4, 0x40, off_rdata, rela_data.size() * 24, SecSymtab, SecData, 8, 24);
+    put_shdr(sh_names[SecSymtab], 2, 0, off_sym, syms.size() * 24, SecStrtab, first_global, 8, 24);
+    put_shdr(sh_names[SecStrtab], 3, 0, off_str, strtab.size(), 0, 0, 1, 0);
+    put_shdr(sh_names[SecShstrtab], 3, 0, off_shstr, shstr.size(), 0, 0, 1, 0);
+
+    const u8 ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
+    std::memcpy(out.data(), ident, 16);
+    auto put_hdr = [&](usize at, auto... v) { ((std::memcpy(&out[at], &v, sizeof v), at += sizeof v), ...); };
+    put_hdr(16, u16{1}, u16{arch_info.elf_machine}, u32{1}, u64{0}, u64{0}, shoff, u32{0},
+            u16{64}, u16{0}, u16{0}, u16{64}, u16{SecCount}, u16{SecShstrtab});
+
+    auto bytes = [](const void* p, usize n) { return StringView(static_cast<const char*>(p), n); };
+    write_output_file(path, {bytes(out.data(), out.size())}, false);
+}
+
 String object_file(const String& payload) {
     const char shstr[] = "\0.ftlc.tu\0.shstrtab";
     u64 data = 64, strtab = data + payload.size(), shoff = (strtab + sizeof shstr + 7) & ~u64{7};
