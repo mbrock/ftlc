@@ -3358,6 +3358,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor;
+    parse_setup.native_object = opt.native_object;
     Program prog = parse(lx, user_start, cxx);
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");

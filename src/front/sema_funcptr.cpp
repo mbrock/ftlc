@@ -1840,6 +1840,9 @@ bool Parser::build_fn_dispatchers() {
                 raw &= word(p);
                 ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
             }
+            // Native loaders can return a typed pointer with no data-pointer cast.
+            // The native call site handles stack arguments, unlike the runtime thunk.
+            if (raw && parse_setup.native_object) raw_fn = runtime_func("__ftl_fnptr_raw");
             raw &= ints <= 5 && floats <= 8;
             if (raw && from_data) raw_fn = runtime_func("__ftl_fnptr_raw");
             i64 span = 0;
@@ -1882,9 +1885,11 @@ bool Parser::build_fn_dispatchers() {
         bool wide = (open || (data_other && info.fty->variadic)) && !info.noproto && !info.wrapper && !(open ? fp_wide_fns_ : fp_data_fns_).empty()
             && fp_words(info.fty);
         auto no_function = [&](Stmt* to) {
-            if (raw_fn && !wide) return returned(to, fp_raw_call(raw_fn, fn_, info.fty->base, loc));
+            if (raw_fn && parse_setup.native_object)
+                to->list().push_back(fp_raw_test(raw_fn, fn_, info.fty->base, loc));
+            else if (raw_fn && !wide) return returned(to, fp_raw_call(raw_fn, fn_, info.fty->base, loc));
             if (wide) {
-                if (raw_fn) to->list().push_back(fp_raw_test(raw_fn, fn_, info.fty->base, loc));
+                if (raw_fn && !parse_setup.native_object) to->list().push_back(fp_raw_test(raw_fn, fn_, info.fty->base, loc));
                 Vec<Expr*> a;
                 for (usize i = first; i < args_end; ++i) a.push_back(var_ref(fn_->params[i], loc));
                 if (open)

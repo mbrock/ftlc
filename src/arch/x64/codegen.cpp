@@ -5244,6 +5244,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static inline const ThinVec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
         if ((!opt_ && !o0_tail(c)) || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
+        if (native_object_ && c->callee->is_runtime && c->callee->name == "__ftl_fnptr_raw") return false;
         const Vec<Inst*>& in = c->block->insts;
         usize n = in.size();
         const Inst* hi = n >= 3 && in[n - 2]->op == Op::CallHi && in[n - 2]->ops[0] == c ? in[n - 2] : nullptr;
@@ -7921,7 +7922,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 moves.reserve(i->ops.size());
                 Vec<Inst*> stack_args;
                 int gi = 0, fi = 0;
-                for (Inst* o : i->ops) {
+                // Keep the target out of the SysV argument sequence, including
+                // when the sixth integer argument needs R9 and later ones spill.
+                bool native = native_object_ && i->callee && i->callee->is_runtime && i->callee->name == "__ftl_fnptr_raw";
+                if (native) moves.push_back({RAX, i->ops[0]});
+                for (usize k = native; k < i->ops.size(); ++k) {
+                    Inst* o = i->ops[k];
                     if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi); r != NoReg) moves.push_back({r, o});
                     else stack_args.push_back(o);
                 }
@@ -7957,6 +7963,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     usize from = a_.here();
                     dispatch(2, id, i->callee);
                     if (bound) a_.code[from - 1] = u8(a_.here() - from);
+                } else if (native) {
+                    a_.rr({0xFF}, 2, RAX, false);
                 } else {
                     out_.calls.push_back({a_.call(), i->callee});
                 }
