@@ -9367,6 +9367,18 @@ void Executable::write(const char* path) {
     prefault(img.a.code.data() + img.a.code.size(), img.a.code.capacity() - img.a.code.size());
     img.link.relocs.reserve(relocs);
     if (!opts_.native_object) emit_start(img, m, opts_.stack_protector != 0);
+    else if (m.main) {
+        // libc calls main(argc, argv, envp). Keep its thread pointer and
+        // pass all three arguments through after recording the environment.
+        for (usize g = 0; g < m.globals.size(); ++g)
+            if (m.globals[g].name == "environ" || m.globals[g].name == "__ftl_envp") {
+                img.a.rip_rel = true;
+                img.a.mov_mr(Mem{NoReg, NoReg, 1, 0}, RDX, 8);
+                img.a.rip_rel = false;
+                img.add_abs({u32(img.a.last_abs_disp), i32(g), 0, false, false, false, false, false, true});
+            }
+        img.add_call(img.a.jmp(), m.main);
+    }
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
     if (opts_.debug) {

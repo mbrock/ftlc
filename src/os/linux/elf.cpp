@@ -666,15 +666,13 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
         syms.push_back({0, 0x03, 0, sec, 0, 0});
     u32 tls_sym = u32(syms.size());
     if (!tls.empty()) syms.push_back({add_str("__ftl_tls"), 0x06, 0, SecTls, 0, tls.size()});
-    u64 main_size = 0;
     for (usize k = 0; k < fs.size(); ++k) {
         u64 sz = (k + 1 < fs.size() ? fs[k + 1].first : img.code_size) - fs[k].first;
-        if (fs[k].second == m.main) { main_size = sz; continue; }
-        syms.push_back({add_str(fs[k].second->name), 0x02, 0, SecText, u64(fs[k].first), sz});
+        syms.push_back({add_str(fs[k].second == m.main ? "__ftl_main" : fs[k].second->name), 0x02, 0, SecText, u64(fs[k].first), sz});
     }
     u32 first_global = u32(syms.size());
     if (!m.main || m.main->text_pos < 0) fatal("write_object: missing entry function");
-    syms.push_back({add_str(m.main->name), 0x12, 0, SecText, u64(m.main->text_pos), main_size});
+    syms.push_back({add_str(m.main->name), 0x12, 0, SecText, 0, fs.front().first});
 
     UnorderedMap<const Function*, u32> ext_sym;
     for (const Reloc& r : img.relocs) {
