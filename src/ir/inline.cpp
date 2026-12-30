@@ -2572,10 +2572,15 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                         limit = max(limit, sites(g) <= member_few_sites ? member_few_limit : member_loop_limit);
                     Facts::not_inlined(*f, *g, c, {gs, size, cap, limit, cold_inline_cost, recursive[gi] != 0, site_cold(), loop});
                 }
-                if (ok && !vector_only && m.optimize_size && !g->always_inline && !ai_chain && !vector
-                    && !intrinsic[gi]
-                    && gs > cold_inline_cost && !(live_sites(g) == 1 && !recursive[gi]))
+                // Charge for cloning a shared body at every unprofiled site. Allow
+                // more growth in loops, where the call cost repeats too.
+                if (ok && !vector_only && !g->always_inline && !ai_chain && !vector && !intrinsic[gi]
+                    && (m.optimize_size ? gs > cold_inline_cost
+                        : !hot && gs > (in_loop.contains(c) ? cold_inline_cost : always_inline_cost))
+                    && !(live_sites(g) == 1 && !recursive[gi])) {
+                    if (Facts::on) [[unlikely]] Facts::not_inlined(*f, *g, c, "would duplicate a shared body");
                     ok = false;
+                }
                 if (!ok) continue;
                 if (!f->is_runtime && (g->attrs & FnAttr::Const) && g->is_runtime && !vector_only) {
                     Guard lock(late_mu);
