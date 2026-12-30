@@ -1719,6 +1719,22 @@ static void propagate_constant_copies(Module& m, const Vec<u32>& start, const Ve
                                       const Vec<Vec<CopyLoads>>& copies) {
     auto is_alloca = [](const Inst* i) { return i->op == Op::Alloca; };
     Vec<Unique<Addressed>> callers(m.funcs.size());
+    // Every candidate examines its first call site. Later sites may be
+    // skipped, and earlier targets may rewrite their IR before we read it.
+    Vec<u8> needed(m.funcs.size(), 0);
+    Vec<u32> order;
+    u64 work = 0;
+    for (usize g = 0; g < copies.size(); ++g) {
+        if (copies[g].empty()) continue;
+        u32 k = sites[start[g]].caller;
+        if (needed[k] || (k < g && !copies[k].empty())) continue;
+        needed[k] = 1;
+        order.push_back(k);
+        work += m.funcs[k]->next_id;
+    }
+    parallel_for(order, work * work_ns, [&](u32 k) {
+        callers[k] = std::make_unique<Addressed>(*m.funcs[k], is_alloca);
+    });
     for (usize g = 0; g < copies.size(); ++g) {
         if (copies[g].empty()) continue;
         UnorderedMap<const Inst*, Inst*> repl;
