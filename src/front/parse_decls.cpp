@@ -267,7 +267,7 @@ bool Parser::is_type_start(usize k) const {
                 case S_union: case S___int128: case S___int128_t: case S___uint128_t: case S__Float32: case S__Float64:
                 case S__Float32x: case S__Float64x: case S__Float16: case S__Float128: case S___float128: case S___bf16:
                 case S___ftl_packed_field: case S_alignas: case S__Alignas: case S___ftl_cleanup:
-                case S___ftl_vector_size: case S___ftl_gvec_size: case S___ftl_mode: case S__Complex:
+                case S___ftl_vector_size: case S___ftl_gvec_size: case S___ftl_ext_lanes: case S___ftl_mode: case S__Complex:
                 case S___complex__: case S___thread: case S___typeof: return true;
                 case S__Thread_local: case S__Atomic: case S__BitInt: case S___auto_type: case S__Noreturn: return !cxx();
                 case S___remove_cv: case S___remove_reference: case S___remove_cvref: case S___remove_pointer:
@@ -597,6 +597,7 @@ DeclSpec Parser::decl_spec_impl(Type* base, bool is_const) {
     int longs = 0, ints = 0;
     bool is_unsigned = false, is_signed = false, saw_short = false, int128 = false;
     i64 align_as = 0, vector_bytes = 0, mode_bytes = 0;
+    bool ext_lanes = false;
     bool gvec = false;
     bool saw_complex = false, saw_atomic = false, saw_volatile = false;
     SrcLoc complex_at{};
@@ -774,8 +775,9 @@ DeclSpec Parser::decl_spec_impl(Type* base, bool is_const) {
                     next();
                     continue;
                 }
-                if ((n == "__ftl_vector_size" || n == "__ftl_gvec_size") && peek(1).kind == Tok::LParen) {
-                    gvec = n == "__ftl_gvec_size";
+                if ((n == "__ftl_vector_size" || n == "__ftl_gvec_size" || t.sym == S___ftl_ext_lanes) && peek(1).kind == Tok::LParen) {
+                    ext_lanes = t.sym == S___ftl_ext_lanes;
+                    gvec = ext_lanes || n == "__ftl_gvec_size";
                     next();
                     next();
                     vector_bytes = vector_size_bytes(base);
@@ -1389,7 +1391,11 @@ Expr* e = expression();
             if (base != void_type) base = qualified_type(base, false);
             else base = volatile_void_ ? volatile_void_ : (volatile_void_ = qualified_type(base, false));
         }
-        if (vector_bytes) base = gvec ? cxx_gvec(base, vector_bytes, peek().loc()) : gnu_vector(base, vector_bytes, peek().loc());
+        if (ext_lanes) {
+            if (vector_bytes != 3 || base->kind != TypeKind::Float)
+                fatal_unsupported(peek().loc(), Unsupported::ext_vector_type);
+            base = gnu_vector(base, vector_bytes * base->size, peek().loc(), true);
+        } else if (vector_bytes) base = gvec ? cxx_gvec(base, vector_bytes, peek().loc()) : gnu_vector(base, vector_bytes, peek().loc());
         if (align_as > base->align && base->kind != TypeKind::Void) base = aligned_type(base, u32(align_as));
     }
     ds.ty = base;

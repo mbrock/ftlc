@@ -4585,7 +4585,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Type* vec_like(Type* v, Type* elem, i64 bytes, SrcLoc loc) {
         return is_gnu_vector(unqual(v)) ? gnu_vector(elem, bytes, loc) : cxx_gvec(elem, bytes, loc);
     }
-    Type* gnu_vector(Type* elem, i64 bytes, SrcLoc loc);
+    Type* gnu_vector(Type* elem, i64 bytes, SrcLoc loc, bool padded = false);
     bool vec_differs_in_sign(Type* a, Type* b) const;
     bool is_vector_like(Type* t) const;
     Expr* vec_neon(ExprKind op, Type* vt, Type* rt, Var* a, Var* b, Expr*& seq, SrcLoc loc);

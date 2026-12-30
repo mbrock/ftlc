@@ -1084,7 +1084,15 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     if (a == "ms_abi") fatal_unsupported(t[i].loc(), Unsupported::ms_abi);
                     if (a == "scalar_storage_order") fatal_unsupported(t[i].loc(), Unsupported::scalar_storage_order);
                     if (a == "strub") fatal_unsupported(t[i].loc(), Unsupported::strub);
-                    if (a == "ext_vector_type") fatal_unsupported(t[i].loc(), Unsupported::ext_vector_type);
+                    if (a == "ext_vector_type") {
+                        if (!cxx || i + 1 >= t.size() || t[i + 1].kind != Tok::LParen)
+                            fatal_unsupported(t[i].loc(), Unsupported::ext_vector_type);
+                        usize j = i + 1;
+                        Vec<Token> lanes = paren_arg(j);
+                        place_vector_size(t, from, w, j, at, lanes, S___ftl_ext_lanes);
+                        i = j + 1;
+                        continue;
+                    }
                     if (i + 2 < t.size() && t[i + 2].kind == Tok::StrLit && (a == "alias" || a == "section"))
                         (a == "alias" ? alias_of : section) = interner().intern(lx.strings[t[i + 2].str]) + 1;
                     if constexpr (target_has_host_names) host_name_attr(lx, i, a, host);

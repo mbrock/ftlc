@@ -46,7 +46,7 @@ enum class Tok : u8 {
     X(_Float64x, SE) X(friend, S) X(__ftl_ld, 0) X(__ftl_f128, 0) X(__ftl_f16, 0) X(__ftl_bf16, 0)                     \
     X(__ftl_cleanup, S) X(__ftl_cplx, 0) X(__ftl_cplxf, 0) X(__ftl_cplxf128, 0) X(__ftl_cplxf16, 0)     \
     X(__ftl_cplxbf16, 0) X(__ftl_gvec, 0)                    \
-    X(__ftl_gvec_size, S) X(__ftl_i128, 0) X(__ftl_mode, S) X(__ftl_no_unique_address, 0)       \
+    X(__ftl_gvec_size, S) X(__ftl_ext_lanes, S) X(__ftl_i128, 0) X(__ftl_mode, S) X(__ftl_no_unique_address, 0)       \
     X(__ftl_packed, S) X(__ftl_packed_field, S) X(__ftl_u128, 0)           \
     X(__ftl_vector_size, S) X(function, SE) X(get, 0) X(hooks, 0) X(__imag__, 0) X(_Imaginary, S)   \
     X(__int128, SE) X(__int128_t, SE) X(int16_t, F) X(int32_t, F) X(int64_t, F)        \
