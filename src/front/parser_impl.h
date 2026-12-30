@@ -1233,8 +1233,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     void declare_lazy_members(Type* st, u32 sym);
     void declare_all_lazy_members(StructDef* sd);
     void declare_lazy_decls(Type* st, const Vec<usize>& todo);
+    enum LazyMark { LazyMethods = 1, LazyClass = 2 };
     int lazy_mark(TemplateDef* td);
-    bool lazy_members_marked(TemplateDef* td) { return lazy_mark(td) != 0; }
     void lazy_named(StructDef* sd, u32 sym);
     void lazy_named_slow(StructDef* sd, u32 sym);
     void member_template(Type* cls, TemplateDef* pre = nullptr);

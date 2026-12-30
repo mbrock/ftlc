@@ -22,7 +22,9 @@ static int add(enum Codec codec, struct View src) { return codec + src.size - sr
 void init(struct Decoder* d) { d->add = &add; }
 EOF
 cat > "$tmp/main.cpp" <<'EOF'
+#include <array>
 #include <cstdlib>
+#include <iterator>
 #include <string_view>
 #include <thread>
 extern "C" {
@@ -37,8 +39,13 @@ template<unsigned long I> int get(int) { return 1; }
 template<auto X> int get(int) { return 2; }
 template<class T> consteval std::string_view name() { return __PRETTY_FUNCTION__; }
 static_assert(name<Tag>().starts_with("consteval std::string_view name() [with T = Tag"));
+using Reverse = std::array<int, 3>::reverse_iterator;
+static_assert(std::random_access_iterator<Reverse>);
 thread_local int value = 17;
 int main() {
+    std::array<int, 3> values{2, 4, 9};
+    Reverse r = values.rbegin();
+    if (r[1] != 4 || r.base() != values.end()) return 6;
     if (get<Tag{}>(2) != 2) return 1;
     V a{1,2,3}, b{2,3,5}, c = a + b * 2.f;
     if (c[0] != 5 || c[1] != 8 || c[2] != 13) return 2;
