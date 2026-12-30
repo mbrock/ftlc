@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #include "front/parser_impl.h"
+#include "support/parallel.h"
 
 namespace Ftl {
 
@@ -2004,17 +2005,25 @@ void Parser::c_names() {
         name[u8(k)] = 1;
     name[u8(Tok::KwNullptr)] = name[u8(Tok::KwConstexpr)] = c17;
     for (Tok k : {Tok::KwBool, Tok::KwTrue, Tok::KwFalse}) name[u8(k)] = c17 && !stdbool;
-    for (usize i = user_start_; i < prog_end_; ++i) {
-        Token& t = toks_[i];
-        if (t.kind == Tok::Ident) {
-            if (t.sym == sym_tls && tls_kw && !(unit_langs_ && lang_at(i))) t.sym = sym_tls_kw;
-            continue;
+    auto convert = [&](usize from, usize to) {
+        for (usize i = from; i < to; ++i) {
+            Token& t = toks_[i];
+            if (t.kind == Tok::Ident) {
+                if (t.sym == sym_tls && tls_kw) t.sym = sym_tls_kw;
+            } else if (name[u8(t.kind)]) {
+                t.sym = u32(t.kind) - u32(Tok::KwInt);
+                t.kind = Tok::Ident;
+                t.suffix = 0;
+            }
         }
-        if (!name[u8(t.kind)] || (unit_langs_ && lang_at(i))) continue;
-        t.sym = u32(t.kind) - u32(Tok::KwInt);
-        t.kind = Tok::Ident;
-        t.suffix = 0;
-    }
+    };
+    if (!unit_langs_) return convert(user_start_, prog_end_);
+    // In mixed builds only the C units need keyword conversion. Their token
+    // ranges are disjoint and no declarations have been parsed yet.
+    usize n = min(unit_starts_.size(), unit_langs_->size());
+    parallel_for(iota_order(n), (prog_end_ - user_start_) * work_ns, [&](u32 k) {
+        if (!(*unit_langs_)[k]) convert(unit_starts_[k], k + 1 < unit_starts_.size() ? unit_starts_[k + 1] : prog_end_);
+    });
 }
 
 void Parser::set_lang(bool cxx) {
@@ -2094,14 +2103,18 @@ bool Parser::link_earlier_unit_instance(Func* f) {
         return String("?");
     };
     Vec<Func*> named;
-    for (u32 i = last_function_named(f->name); i != UINT32_MAX; i = earlier_named_[i])
-        named.push_back(prog_.funcs[i]);
+    // Most instances have no earlier definition. Don't scan the template's
+    // entire specialization map for a key until there is a body to compare.
+    for (u32 i = last_function_named(f->name); i != UINT32_MAX; i = earlier_named_[i]) {
+        Func* g = prog_.funcs[i];
+        if (g != f && g->name == f->name && g->inst_of && g->inst_of != f->inst_of && g->body && !g->runtime)
+            named.push_back(g);
+    }
     if (named.empty()) return false;
     reverse(named);
     String sig = Types::signature(f), fk = key(f);
     for (Func* g : named)
-        if (g != f && g->name == f->name && g->inst_of && g->inst_of != f->inst_of && g->body && !g->runtime
-            && same_type(g->ty, f->ty) && Types::signature(g) == sig && key(g) == fk) {
+        if (same_type(g->ty, f->ty) && Types::signature(g) == sig && key(g) == fk) {
             f->link = g;
             f->lazy = nullptr;
             use(g);
