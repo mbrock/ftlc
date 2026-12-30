@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Small compiler regressions that don't require the game, its assets or Vulkan.
+set -euo pipefail
+: "${FTLC:?path to the compiler}"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/host.c" <<'EOF'
+static double sum(long a, long b, long c, long d, long e, long f, long g, double h) {
+    return a + 10*b + 100*c + 1000*d + 10000*e + 100000*f + 1000000*g + h;
+}
+__typeof__(&sum) load(void) { return sum; }
+EOF
+cat > "$tmp/callback.h" <<'EOF'
+enum Codec { raw, compressed };
+struct View { long size, offset; };
+struct Decoder { int (*add)(enum Codec, struct View); };
+void init(struct Decoder*);
+EOF
+cat > "$tmp/callback.c" <<'EOF'
+#include "callback.h"
+static int add(enum Codec codec, struct View src) { return codec + src.size - src.offset; }
+void init(struct Decoder* d) { d->add = &add; }
+EOF
+cat > "$tmp/main.cpp" <<'EOF'
+#include <cstdlib>
+#include <string_view>
+#include <thread>
+extern "C" {
+#include "callback.h"
+using Fn = double (*)(long,long,long,long,long,long,long,double);
+Fn load();
+}
+using V = float __attribute__((ext_vector_type(3)));
+static_assert(sizeof(V) == 16 && alignof(V) == 16);
+struct Tag {};
+template<unsigned long I> int get(int) { return 1; }
+template<auto X> int get(int) { return 2; }
+template<class T> consteval std::string_view name() { return __PRETTY_FUNCTION__; }
+static_assert(name<Tag>().starts_with("consteval std::string_view name() [with T = Tag"));
+thread_local int value = 17;
+int main() {
+    if (get<Tag{}>(2) != 2) return 1;
+    V a{1,2,3}, b{2,3,5}, c = a + b * 2.f;
+    if (c[0] != 5 || c[1] != 8 || c[2] != 13) return 2;
+    if (load()(1,2,3,4,5,6,7,0.5) != 7654321.5) return 3;
+    Decoder d{};
+    init(&d);
+    if (d.add(compressed, View{42, 6}) != 37) return 4;
+    value = 103;
+    int seen = 0;
+    std::thread worker([&] { seen = value; value = 8; });
+    worker.join();
+    if (seen != 17 || value != 103) return 5;
+    const char* env = std::getenv("FTLC_TEST_ENV");
+    return !env || std::string_view(env) != "present";
+}
+EOF
+for opt in -O0 -O3; do
+    "$FTLC" --native-object -std=c++23 "$opt" "$tmp/main.cpp" "$tmp/callback.c" -o "$tmp/game.o"
+    cc "$tmp/game.o" "$tmp/host.c" -pthread -lm -o "$tmp/game"
+    FTLC_TEST_ENV=present "$tmp/game"
+done
