@@ -8396,6 +8396,13 @@ void generate(Function* f, const Module& m, const CodegenOptions& opts, FuncCode
     }
     if (f->is_runtime && !target_os_windows && (f->name == "__ftl_clone" || f->name == "__ftl_spawn_clone")) {
         const char* child = f->name == "__ftl_clone" ? "__ftl_thread_main" : "__ftl_spawn_child";
+        if (opts.native_object && f->name == "__ftl_clone") {
+            out.a.rip_rel = true;
+            out.a.lea(RAX, Mem{NoReg, NoReg, 1, 0});
+            out.asm_calls.push_back({u32(out.a.last_abs_disp), RelocKind::CallRel32Off, false, -1, 0, find_function(m, child)});
+            out.a.byte(0xC3);
+            return;
+        }
         for (u8 b : {0x49, 0x89, 0xCA, 0xB8, 0x38, 0, 0, 0, 0x0F, 0x05, 0x48, 0x85, 0xC0, 0x75, 0x0C, 0x31, 0xED,
                      0x4C, 0x89, 0xCF})
             out.a.byte(b);

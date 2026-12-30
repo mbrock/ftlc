@@ -572,12 +572,13 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
     enum : u16 {
         SecNull = 0, SecText = 1, SecRo = 2, SecRelro = 3, SecData = 4, SecBss = 5,
         SecStack = 6, SecRelaText = 7, SecRelaRelro = 8, SecRelaData = 9,
-        SecSymtab = 10, SecStrtab = 11, SecShstrtab = 12, SecCount = 13
+        SecSymtab = 10, SecStrtab = 11, SecShstrtab = 12, SecTls = 13, SecCount = 14
     };
 
     Vec<u16> glob_sec(m.globals.size(), SecNull);
     Vec<u64> glob_off(m.globals.size(), 0), str_off(m.strings.size(), 0);
-    Vec<u8> ro, relro, data;
+    Vec<u8> ro, relro, data, tls;
+    u64 tls_align = 1;
     u64 ro_align = 16, relro_align = 16, data_align = 16, bss_align = 16, bss_size = 0;
 
     UnorderedMap<StringView, u64> pooled;
@@ -595,9 +596,16 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
     for (usize i = 0; i < m.globals.size(); ++i) {
         const Global& g = m.globals[i];
         if (!glob_live[i]) continue;
-        if (g.tls) fatal("write_object: unexpected thread-local global '{}'", g.name);
         u64 al = max<u64>(g.align, 1);
-        if (g.zero) {
+        if (g.tls) {
+            if (!g.relocs.empty()) fatal("write_object: relocation in thread-local initializer '{}'", g.name);
+            tls_align = max(tls_align, al);
+            while (tls.size() % al) tls.push_back(0);
+            glob_sec[i] = SecTls;
+            glob_off[i] = tls.size();
+            if (g.zero) tls.resize(tls.size() + g.size);
+            else tls.insert(tls.end(), g.data.begin(), g.data.end());
+        } else if (g.zero) {
             bss_align = max(bss_align, al);
             bss_size = (bss_size + al - 1) & ~(al - 1);
             glob_sec[i] = SecBss;
@@ -656,6 +664,8 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
     syms.push_back({0, 0, 0, 0, 0, 0});
     for (u16 sec : {SecText, SecRo, SecRelro, SecData, SecBss})
         syms.push_back({0, 0x03, 0, sec, 0, 0});
+    u32 tls_sym = u32(syms.size());
+    if (!tls.empty()) syms.push_back({add_str("__ftl_tls"), 0x06, 0, SecTls, 0, tls.size()});
     u64 main_size = 0;
     for (usize k = 0; k < fs.size(); ++k) {
         u64 sz = (k + 1 < fs.size() ? fs[k + 1].first : img.code_size) - fs[k].first;
@@ -670,7 +680,9 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
     for (const Reloc& r : img.relocs) {
         if (r.kind == RelocKind::CallRel32 && r.func->text_pos < 0 && r.func->undefined) {
             auto [it, fresh] = ext_sym.try_emplace(r.func, u32(syms.size()));
-            if (fresh) syms.push_back({add_str(r.func->name), 0x10, 0, 0, 0, 0});
+            StringView name = r.func->name;
+            if (r.func->is_runtime && name.starts_with("__ftl_native_pthread_")) name.remove_prefix(13);
+            if (fresh) syms.push_back({add_str(name), 0x10, 0, 0, 0, 0});
         }
     }
 
@@ -703,6 +715,11 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
                 std::memcpy(img.code + r.at, &v, 8);
                 break;
             }
+            case RelocKind::TpOff32:
+                // R_X86_64_TPOFF32: the linker places this block relative to FS.
+                patch32(r.at, 0);
+                rela_text.push_back({r.at, (u64(tls_sym) << 32) | 23u, i64(glob_off[r.index]) + r.addend});
+                break;
             case RelocKind::Rel32: {
                 u16 sym = r.is_string ? SecRo : glob_sec[r.index];
                 i64 add = i64(r.is_string ? str_off[r.index] : glob_off[r.index]) + r.addend - 4;
@@ -726,7 +743,7 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
         0,
         shname(".text"), shname(".rodata"), shname(".data.rel.ro"), shname(".data"), shname(".bss"),
         shname(".note.GNU-stack"), shname(".rela.text"), shname(".rela.data.rel.ro"), shname(".rela.data"),
-        shname(".symtab"), shname(".strtab"), shname(".shstrtab")
+        shname(".symtab"), shname(".strtab"), shname(".shstrtab"), shname(".tdata")
     };
 
     Vec<u8> out(64, 0);
@@ -752,6 +769,7 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
     u64 off_ro = append_bytes(ro.data(), ro.size(), ro_align);
     u64 off_relro = append_bytes(relro.data(), relro.size(), relro_align);
     u64 off_data = append_bytes(data.data(), data.size(), data_align);
+    u64 off_tls = append_bytes(tls.data(), tls.size(), tls_align);
     u64 off_rtext = append_relas(rela_text);
     u64 off_rrelro = append_relas(rela_relro);
     u64 off_rdata = append_relas(rela_data);
@@ -798,6 +816,7 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
     put_shdr(sh_names[SecSymtab], 2, 0, off_sym, syms.size() * 24, SecStrtab, first_global, 8, 24);
     put_shdr(sh_names[SecStrtab], 3, 0, off_str, strtab.size(), 0, 0, 1, 0);
     put_shdr(sh_names[SecShstrtab], 3, 0, off_shstr, shstr.size(), 0, 0, 1, 0);
+    put_shdr(sh_names[SecTls], 1, 0x403, off_tls, tls.size(), 0, 0, tls_align, 0);
 
     const u8 ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
     std::memcpy(out.data(), ident, 16);

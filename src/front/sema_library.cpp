@@ -3815,6 +3815,7 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         wr_seen_ = v->var;
         return int_lit(1, int_type, loc);
     }
+    if (nullary("__builtin_ftl_native_object")) return int_lit(parse_setup.native_object, int_type, loc);
     if (nullary("__builtin_ftl_threads_used")) {
         thr_used_seen_ = true;
         return int_lit(1, int_type, loc);

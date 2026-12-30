@@ -185,6 +185,9 @@ int __ftl_gettid(void) {
   return __ftl_tid;
 }
 int __ftl_live_threads = 1;
+int __ftl_native_pthread_create(unsigned long*, void*, long, void*);
+int __ftl_native_pthread_detach(unsigned long);
+void __ftl_native_pthread_exit(void*);
 __thread void (*__ftl_exit_notes_run)(void);
 void __ftl_thread_exit(void* r) {
   struct __ftl_thread* t = __ftl_self_thread;
@@ -204,11 +207,17 @@ void __ftl_thread_exit(void* r) {
   __ftl_spare_put_all_at_exit();
   for (int k = 0; k < 2; k++)
     if (__ftl_big_cache[k]) __builtin_syscall(__FTL_NR_munmap, (long)(__ftl_big_cache[k] - 16), __ftl_big_size(__ftl_big_cache[k]) + 16);
+  if (__builtin_ftl_native_object()) {
+    __FTL_XCHG4(&t->tid, 0);
+    __ftl_futex_wake(&t->tid, 1);
+    __ftl_native_pthread_exit(0);
+  }
   for (;;) __builtin_syscall(__FTL_NR_exit, 0);
 }
 void __ftl_thread_main(struct __ftl_thread* t) {
   __ftl_self_thread = t;
   __ftl_tid = (int)__builtin_syscall(__FTL_NR_gettid);
+  if (__builtin_ftl_native_object()) __FTL_XCHG4(&t->tid, __ftl_tid);
   __ftl_tls_init();
   if (__FTL_LOADP(&__ftl_dead_owners)) __ftl_me_get();
   __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&t->sigmask, 0, 8);
@@ -267,7 +276,8 @@ static void __ftl_reap_detached(void) {
 }
 #define __FTL_THREAD_ROOM (((long)(sizeof(struct __ftl_thread) + 64 + 127) & ~127L) - 64)
 struct __ftl_thread* __ftl_thread_create_stack(void* (*fn)(void*), void* arg, long stack, unsigned long* out, long top) {
-  long tls = __ftl_tls_info[1];
+  int native = __builtin_ftl_native_object();
+  long tls = native ? 0 : __ftl_tls_info[1];
   if (__ftl_detached) __ftl_reap_detached();
   if (__ftl_fflush_hook) __ftl_fflush_hook();
   if (!__ftl_threaded) __FTL_OSB(1), __ftl_sin_share();
@@ -279,7 +289,7 @@ struct __ftl_thread* __ftl_thread_create_stack(void* (*fn)(void*), void* arg, lo
   long flags = stack, size = (tls + 128 + align + pm) & ~pm;
 #else
   long flags = 0x3d0f00;
-  long size = (g + (top ? 0 : stack) + tls + __FTL_THREAD_ROOM + 64 + align + pm) & ~pm;
+  long size = (g + (top || native ? 0 : stack) + tls + __FTL_THREAD_ROOM + 64 + align + pm) & ~pm;
 #endif
   char* map = __ftl_stack_reuse(size);
   int reused = map != 0;
@@ -301,10 +311,10 @@ struct __ftl_thread* __ftl_thread_create_stack(void* (*fn)(void*), void* arg, lo
     memset(b, 0, (unsigned long)(map + size - b));
   }
   *(char**)tcb = tcb;
-  if (__builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
+  if (!native && __builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
   char* block = tcb - tls;
   void* memcpy(void* d, const void* s, unsigned long n);
-  long init = __ftl_tls_info[4];
+  long init = native ? 0 : __ftl_tls_info[4];
   if (init) memcpy(block + tls - init, (char*)__ftl_tls_info[0] + tls - init, (unsigned long)init);
   t->fn = fn;
   t->arg = arg;
@@ -319,7 +329,14 @@ struct __ftl_thread* __ftl_thread_create_stack(void* (*fn)(void*), void* arg, lo
   __FTL_XADD4(&__ftl_live_threads, 1);
   unsigned long all = ~0UL;
   __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&all, (long)&t->sigmask, 8);
+  if (native) t->tid = -1;
   long c = __ftl_clone(flags, sp, &t->tid, &t->tid, tcb, t);
+  if (__builtin_ftl_native_object()) {
+    // Native __ftl_clone supplies the real entry address, not a dispatch ID.
+    unsigned long host;
+    c = -__ftl_native_pthread_create(&host, 0, c, t);
+    if (!c) __ftl_native_pthread_detach(host);
+  }
   __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&t->sigmask, 0, 8);
   if (c < 0) {
     __FTL_XADD4(&__ftl_live_threads, -1);
