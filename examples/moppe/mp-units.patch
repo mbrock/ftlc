@@ -1,0 +1,484 @@
+diff --git a/src/core/include/mp-units/bits/hacks.h b/src/core/include/mp-units/bits/hacks.h
+index 03c2456b9..8653cd03a 100644
+--- a/src/core/include/mp-units/bits/hacks.h
++++ b/src/core/include/mp-units/bits/hacks.h
+@@ -169,7 +169,7 @@ inline constexpr bool is_complete = requires { sizeof(T) > 0; };
+ // all of those members there. Confirmed on MSVC 19.51 (`_MSC_VER` 1951). Older versions are untested and
+ // keep the hack. Extend the branch to a newer version only after that version is confirmed to have the
+ // same bug.
+-#if MP_UNITS_COMP_MSVC && MP_UNITS_COMP_MSVC <= 1951
++#if defined(__FTLC__) || MP_UNITS_COMP_MSVC && MP_UNITS_COMP_MSVC <= 1951
+ #define MP_UNITS_EAGER_STATIC_MEMBER_INIT_HACK 1
+ #else
+ #define MP_UNITS_EAGER_STATIC_MEMBER_INIT_HACK 0
+diff --git a/src/core/include/mp-units/bits/text_tools.h b/src/core/include/mp-units/bits/text_tools.h
+index 5bff612a5..38c3f64a5 100644
+--- a/src/core/include/mp-units/bits/text_tools.h
++++ b/src/core/include/mp-units/bits/text_tools.h
+@@ -45,28 +45,28 @@ namespace mp_units::detail {
+
+ template<std::intmax_t Value>
+   requires(0 <= Value) && (Value < 10)
+-constexpr basic_fixed_string superscript_number = u8"";
++constexpr auto superscript_number = basic_fixed_string{u8""};
+
+ template<>
+-inline constexpr basic_fixed_string superscript_number<0> = u8"⁰" /* U+2070 SUPERSCRIPT ZERO */;
++inline constexpr auto superscript_number<0> = basic_fixed_string{u8"⁰" /* U+2070 SUPERSCRIPT ZERO */};
+ template<>
+-inline constexpr basic_fixed_string superscript_number<1> = u8"¹" /* U+00B9 SUPERSCRIPT ONE */;
++inline constexpr auto superscript_number<1> = basic_fixed_string{u8"¹" /* U+00B9 SUPERSCRIPT ONE */};
+ template<>
+-inline constexpr basic_fixed_string superscript_number<2> = u8"²" /* U+00B2 SUPERSCRIPT TWO */;
++inline constexpr auto superscript_number<2> = basic_fixed_string{u8"²" /* U+00B2 SUPERSCRIPT TWO */};
+ template<>
+-inline constexpr basic_fixed_string superscript_number<3> = u8"³" /* U+00B3 SUPERSCRIPT THREE */;
++inline constexpr auto superscript_number<3> = basic_fixed_string{u8"³" /* U+00B3 SUPERSCRIPT THREE */};
+ template<>
+-inline constexpr basic_fixed_string superscript_number<4> = u8"⁴" /* U+2074 SUPERSCRIPT FOUR */;
++inline constexpr auto superscript_number<4> = basic_fixed_string{u8"⁴" /* U+2074 SUPERSCRIPT FOUR */};
+ template<>
+-inline constexpr basic_fixed_string superscript_number<5> = u8"⁵" /* U+2075 SUPERSCRIPT FIVE */;
++inline constexpr auto superscript_number<5> = basic_fixed_string{u8"⁵" /* U+2075 SUPERSCRIPT FIVE */};
+ template<>
+-inline constexpr basic_fixed_string superscript_number<6> = u8"⁶" /* U+2076 SUPERSCRIPT SIX */;
++inline constexpr auto superscript_number<6> = basic_fixed_string{u8"⁶" /* U+2076 SUPERSCRIPT SIX */};
+ template<>
+-inline constexpr basic_fixed_string superscript_number<7> = u8"⁷" /* U+2077 SUPERSCRIPT SEVEN */;
++inline constexpr auto superscript_number<7> = basic_fixed_string{u8"⁷" /* U+2077 SUPERSCRIPT SEVEN */};
+ template<>
+-inline constexpr basic_fixed_string superscript_number<8> = u8"⁸" /* U+2078 SUPERSCRIPT EIGHT */;
++inline constexpr auto superscript_number<8> = basic_fixed_string{u8"⁸" /* U+2078 SUPERSCRIPT EIGHT */};
+ template<>
+-inline constexpr basic_fixed_string superscript_number<9> = u8"⁹" /* U+2079 SUPERSCRIPT NINE */;
++inline constexpr auto superscript_number<9> = basic_fixed_string{u8"⁹" /* U+2079 SUPERSCRIPT NINE */};
+
+ inline constexpr symbol_text superscript_minus(u8"⁻" /* U+207B SUPERSCRIPT MINUS */, "-");
+
+diff --git a/src/core/include/mp-units/framework/construction_helpers.h b/src/core/include/mp-units/framework/construction_helpers.h
+index b89b09dc5..c0e299dfc 100644
+--- a/src/core/include/mp-units/framework/construction_helpers.h
++++ b/src/core/include/mp-units/framework/construction_helpers.h
+@@ -42,7 +42,7 @@ template<Reference R>
+   requires detail::SymbolicArg<R>
+ struct delta_ {
+   template<typename FwdRep, RepresentationOf<get_quantity_spec(R{})> Rep = std::remove_cvref_t<FwdRep>>
+-  [[nodiscard]] constexpr quantity<R{}, Rep> operator()(FwdRep && lhs) const
++  [[nodiscard]] constexpr auto operator()(FwdRep && lhs) const
+   {
+     return quantity{std::forward<FwdRep>(lhs), R{}};
+   }
+@@ -52,9 +52,11 @@ template<Reference R>
+   requires detail::SymbolicArg<R>
+ struct point_ {
+   template<typename FwdRep, RepresentationOf<get_quantity_spec(R{})> Rep = std::remove_cvref_t<FwdRep>>
+-  [[nodiscard]] constexpr quantity_point<R{}, default_point_origin(R{}), Rep> operator()(FwdRep && lhs) const
++  [[nodiscard]] constexpr auto operator()(FwdRep && lhs) const
+   {
+-    return quantity_point{quantity{std::forward<FwdRep>(lhs), R{}}};
++    constexpr auto origin = default_point_origin(R{});
++    static_assert(PointOriginFor<decltype(origin), get_quantity_spec(R{})>);
++    return quantity_point<R{}, origin, Rep>{quantity<R{}, Rep>{std::forward<FwdRep>(lhs), R{}}};
+   }
+ };
+
+diff --git a/src/core/include/mp-units/framework/dimension.h b/src/core/include/mp-units/framework/dimension.h
+index 49f93c120..3b94dd916 100644
+--- a/src/core/include/mp-units/framework/dimension.h
++++ b/src/core/include/mp-units/framework/dimension.h
+@@ -65,19 +65,19 @@ MP_UNITS_EXPORT struct dimension_one;
+ namespace detail {
+
+ template<typename... Expr>
+-struct derived_dimension_impl : expr_fractions<dimension_one, Expr...> {};
++struct derived_dimension_impl : expr_fractions<struct dimension_one, Expr...> {};
+
+ struct dimension_interface {
+   template<Dimension Lhs, Dimension Rhs>
+   [[nodiscard]] friend consteval Dimension auto operator*(Lhs, Rhs)
+   {
+-    return expr_multiply<derived_dimension, dimension_one>(Lhs{}, Rhs{});
++    return expr_multiply<derived_dimension, struct dimension_one>(Lhs{}, Rhs{});
+   }
+
+   template<Dimension Lhs, Dimension Rhs>
+   [[nodiscard]] friend consteval Dimension auto operator/(Lhs, Rhs)
+   {
+-    return expr_divide<derived_dimension, dimension_one>(Lhs{}, Rhs{});
++    return expr_divide<derived_dimension, struct dimension_one>(Lhs{}, Rhs{});
+   }
+
+   template<Dimension Lhs, Dimension Rhs>
+diff --git a/src/core/include/mp-units/framework/quantity.h b/src/core/include/mp-units/framework/quantity.h
+index 3e34bb5f7..cb716c6c9 100644
+--- a/src/core/include/mp-units/framework/quantity.h
++++ b/src/core/include/mp-units/framework/quantity.h
+@@ -1062,18 +1062,6 @@ public:
+     return numerical_value_is_an_implementation_detail_;
+   }
+
+-  template<typename Q_, QuantityLike Q = std::remove_cvref_t<Q_>>
+-    requires detail::QuantityConstructibleFrom<detail::quantity_like_type<Q>, quantity>
+-  [[nodiscard]] explicit(quantity_like_traits<Q>::explicit_export ||
+-                         !std::convertible_to<quantity, detail::quantity_like_type<Q>>) constexpr
+-  // NOLINTNEXTLINE(google-explicit-constructor, hicpp-explicit-conversions)
+-  operator Q_() const
+-    noexcept(noexcept(quantity_like_traits<Q>::from_numerical_value(numerical_value_is_an_implementation_detail_)) &&
+-             std::is_nothrow_copy_constructible_v<rep>)
+-  {
+-    return quantity_like_traits<Q>::from_numerical_value(
+-      numerical_value_in(get_unit(quantity_like_traits<Q>::reference)));
+-  }
+
+   // member unary operators
+   [[nodiscard]] constexpr QuantityOf<quantity_spec> auto operator+() const
+diff --git a/src/core/include/mp-units/framework/quantity_point.h b/src/core/include/mp-units/framework/quantity_point.h
+index b48bd865c..9db463361 100644
+--- a/src/core/include/mp-units/framework/quantity_point.h
++++ b/src/core/include/mp-units/framework/quantity_point.h
+@@ -280,7 +280,7 @@ constexpr bool is_specialization_of_natural_point_origin<natural_point_origin_<Q
+
+
+ MP_UNITS_EXPORT template<Reference R>
+-[[nodiscard]] consteval PointOriginFor<get_quantity_spec(R{})> auto default_point_origin(R)
++[[nodiscard]] consteval auto default_point_origin(R)
+ {
+   if constexpr (requires { get_unit(R{})._point_origin_; })
+     return get_unit(R{})._point_origin_;
+@@ -1174,7 +1174,7 @@ public:
+   }
+
+   template<detail::SameAbsolutePointOriginAs<absolute_point_origin> NewPO>
+-  [[nodiscard]] constexpr QuantityPointOf<(NewPO{})> auto point_for(NewPO new_origin) const
++  [[nodiscard]] constexpr auto point_for(NewPO new_origin) const
+   {
+     if constexpr (std::is_same_v<NewPO, MP_UNITS_NONCONST_TYPE(point_origin)>)
+       return *this;
+@@ -1183,13 +1183,8 @@ public:
+   }
+
+   template<PointOrigin NewPO, typename... Args>
+-    requires detail::HasFrameProjection<absolute_point_origin, detail::get_absolute_point_origin(NewPO{})> &&
+-             requires(quantity_point<reference, absolute_point_origin, Rep> at_src, Args... args) {
+-               {
+-                 frame_projection<absolute_point_origin, detail::get_absolute_point_origin(NewPO{})>(at_src, args...)
+-               } -> QuantityPointOf<detail::get_absolute_point_origin(NewPO{})>;
+-             }
+-  [[nodiscard]] constexpr QuantityPointOf<(NewPO{})> auto point_for(NewPO new_origin, Args&&... args) const
++    requires (sizeof...(Args) > 0)
++  [[nodiscard]] constexpr auto point_for(NewPO new_origin, Args&&... args) const
+   {
+     auto at_src = point_for(absolute_point_origin);
+     constexpr PointOrigin auto abs_tgt = detail::get_absolute_point_origin(NewPO{});
+@@ -1379,43 +1374,6 @@ public:
+     return in<ToRep>(ToU{}, truncated);
+   }
+
+-  // conversion operators
+-  template<typename QP_, QuantityPointLike QP = std::remove_cvref_t<QP_>>
+-    requires(point_origin == quantity_point_like_traits<QP>::point_origin) &&
+-            std::convertible_to<quantity_type, quantity<quantity_point_like_traits<QP>::reference,
+-                                                        typename quantity_point_like_traits<QP>::rep>>
+-  [[nodiscard]] explicit(
+-    quantity_point_like_traits<QP>::explicit_export ||
+-    !std::convertible_to<quantity_type, quantity<quantity_point_like_traits<QP>::reference,
+-                                                 typename quantity_point_like_traits<QP>::rep>>) constexpr
+-  // NOLINTNEXTLINE(google-explicit-constructor, hicpp-explicit-conversions)
+-  operator QP_() const& noexcept(
+-    noexcept(quantity_point_like_traits<QP>::from_numerical_value(
+-      quantity_from_origin_is_an_implementation_detail_.numerical_value_is_an_implementation_detail_)) &&
+-    std::is_nothrow_copy_constructible_v<rep>)
+-  {
+-    return quantity_point_like_traits<QP>::from_numerical_value(
+-      quantity_from_origin_is_an_implementation_detail_.numerical_value_is_an_implementation_detail_);
+-  }
+-
+-  template<typename QP_, QuantityPointLike QP = std::remove_cvref_t<QP_>>
+-    requires(point_origin == quantity_point_like_traits<QP>::point_origin) &&
+-            std::convertible_to<quantity_type, quantity<quantity_point_like_traits<QP>::reference,
+-                                                        typename quantity_point_like_traits<QP>::rep>>
+-  [[nodiscard]] explicit(
+-    quantity_point_like_traits<QP>::explicit_export ||
+-    !std::convertible_to<quantity_type, quantity<quantity_point_like_traits<QP>::reference,
+-                                                 typename quantity_point_like_traits<QP>::rep>>) constexpr
+-  // NOLINTNEXTLINE(google-explicit-constructor, hicpp-explicit-conversions)
+-  operator QP_() && noexcept(
+-    noexcept(quantity_point_like_traits<QP>::from_numerical_value(
+-      quantity_from_origin_is_an_implementation_detail_.numerical_value_is_an_implementation_detail_)) &&
+-    std::is_nothrow_move_constructible_v<rep>)
+-  {
+-    return quantity_point_like_traits<QP>::from_numerical_value(
+-      std::move(quantity_from_origin_is_an_implementation_detail_).numerical_value_is_an_implementation_detail_);
+-  }
+-
+   // member unary operators
+   constexpr quantity_point& operator++() &
+     requires requires { ++quantity_from_origin_is_an_implementation_detail_; }
+diff --git a/src/core/include/mp-units/framework/quantity_spec_definitions.h b/src/core/include/mp-units/framework/quantity_spec_definitions.h
+index 70a182012..e70453d62 100644
+--- a/src/core/include/mp-units/framework/quantity_spec_definitions.h
++++ b/src/core/include/mp-units/framework/quantity_spec_definitions.h
+@@ -275,11 +275,11 @@ struct quantity_spec_interface_base {
+   {
+     if constexpr (detail::kinds_per_factor<Lhs, Rhs>)
+       return detail::close_kinds<Lhs{}, Rhs{}>(
+-        detail::expr_multiply<derived_quantity_spec, dimensionless, type_list_of_quantity_spec_less>(
++        detail::expr_multiply<derived_quantity_spec, struct dimensionless, type_list_of_quantity_spec_less>(
+           detail::open_kinds(lhs), detail::open_kinds(rhs)));
+     else
+       return detail::clone_kind_of<Lhs{}, Rhs{}>(
+-        detail::expr_multiply<derived_quantity_spec, dimensionless, type_list_of_quantity_spec_less>(
++        detail::expr_multiply<derived_quantity_spec, struct dimensionless, type_list_of_quantity_spec_less>(
+           detail::remove_kind(lhs), detail::remove_kind(rhs)));
+   }
+
+@@ -288,11 +288,11 @@ struct quantity_spec_interface_base {
+   {
+     if constexpr (detail::kinds_per_factor<Lhs, Rhs>)
+       return detail::close_kinds<Lhs{}, Rhs{}>(
+-        detail::expr_divide<derived_quantity_spec, dimensionless, type_list_of_quantity_spec_less>(
++        detail::expr_divide<derived_quantity_spec, struct dimensionless, type_list_of_quantity_spec_less>(
+           detail::open_kinds(lhs), detail::open_kinds(rhs)));
+     else
+       return detail::clone_kind_of<Lhs{}, Rhs{}>(
+-        detail::expr_divide<derived_quantity_spec, dimensionless, type_list_of_quantity_spec_less>(
++        detail::expr_divide<derived_quantity_spec, struct dimensionless, type_list_of_quantity_spec_less>(
+           detail::remove_kind(lhs), detail::remove_kind(rhs)));
+   }
+
+@@ -348,10 +348,10 @@ struct quantity_spec_interface_base {
+   [[nodiscard]] friend consteval QuantitySpec auto inverse(Q q)
+   {
+     if constexpr (detail::kinds_per_factor<Q>)
+-      return detail::close_kinds<Q{}>(detail::expr_invert<derived_quantity_spec, dimensionless>(detail::open_kinds(q)));
++      return detail::close_kinds<Q{}>(detail::expr_invert<derived_quantity_spec, struct dimensionless>(detail::open_kinds(q)));
+     else
+       return detail::clone_kind_of<Q{}>(
+-        detail::expr_invert<derived_quantity_spec, dimensionless>(detail::remove_kind(q)));
++        detail::expr_invert<derived_quantity_spec, struct dimensionless>(detail::remove_kind(q)));
+   }
+ };
+
+@@ -750,9 +750,9 @@ struct derived_quantity_spec_impl :
+ #else
+     quantity_spec_interface<derived_quantity_spec<Expr...>>,
+ #endif
+-    expr_fractions<dimensionless, Expr...> {
++    expr_fractions<struct dimensionless, Expr...> {
+   using _base_type_ = derived_quantity_spec_impl;
+-  using _base_ = expr_fractions<dimensionless, Expr...>;
++  using _base_ = expr_fractions<struct dimensionless, Expr...>;
+
+   static constexpr Dimension auto _dimension_ =
+     detail::expr_map<to_dimension, derived_dimension, struct dimension_one>(_base_{});
+@@ -870,7 +870,7 @@ struct kind_of_<Q> : quantity_spec<kind_of_<Q>, Q{}>::_base_type_ {
+
+ MP_UNITS_EXPORT template<QuantitySpec auto Q>
+   requires requires { typename kind_of_<decltype(Q)>; }
+-constexpr kind_of_<MP_UNITS_NTTP_HACK(decltype(Q))> kind_of;
++constexpr kind_of_<MP_UNITS_NTTP_HACK(decltype(Q))> kind_of{};
+
+ namespace detail {
+
+diff --git a/src/core/include/mp-units/framework/reference.h b/src/core/include/mp-units/framework/reference.h
+index 195d87058..03b5ffd29 100644
+--- a/src/core/include/mp-units/framework/reference.h
++++ b/src/core/include/mp-units/framework/reference.h
+@@ -97,42 +97,45 @@ struct reference {
+   }
+
+   template<typename Q2, typename U2>
+-  [[nodiscard]] friend consteval detail::reference_t<Q{} * Q2{}, U{} * U2{}> operator*(reference, reference<Q2, U2>)
++  [[nodiscard]] friend consteval auto operator*(reference, reference<Q2, U2>)
+   {
+-    return {};
++    return detail::reference_t<Q{} * Q2{}, U{} * U2{}>{};
+   }
+
+   template<Unit U2>
+-  [[nodiscard]] friend consteval detail::reference_t<Q{} * get_quantity_spec(U2{}), U{} * U2{}> operator*(reference, U2)
++  [[nodiscard]] friend consteval auto operator*(reference, U2)
+   {
+-    return {};
++    return detail::reference_t<Q{} * get_quantity_spec(U2{}), U{} * U2{}>{};
+   }
+
+   template<Unit U1>
+-  [[nodiscard]] friend consteval detail::reference_t<get_quantity_spec(U1{}) * Q{}, U1{} * U{}> operator*(U1, reference)
++  [[nodiscard]] friend consteval auto operator*(U1, reference)
+   {
+-    return {};
++    return detail::reference_t<get_quantity_spec(U1{}) * Q{}, U1{} * U{}>{};
+   }
+
+   template<typename Q2, typename U2>
+-  [[nodiscard]] friend consteval detail::reference_t<Q{} / Q2{}, U{} / U2{}> operator/(reference, reference<Q2, U2>)
++  [[nodiscard]] friend consteval auto operator/(reference, reference<Q2, U2>)
+   {
+-    return {};
++    return detail::reference_t<Q{} / Q2{}, U{} / U2{}>{};
+   }
+
+   template<Unit U2>
+-  [[nodiscard]] friend consteval detail::reference_t<Q{} / get_quantity_spec(U2{}), U{} / U2{}> operator/(reference, U2)
++  [[nodiscard]] friend consteval auto operator/(reference, U2)
+   {
+-    return {};
++    return detail::reference_t<Q{} / get_quantity_spec(U2{}), U{} / U2{}>{};
+   }
+
+   template<Unit U1>
+-  [[nodiscard]] friend consteval detail::reference_t<get_quantity_spec(U1{}) / Q{}, U1{} / U{}> operator/(U1, reference)
++  [[nodiscard]] friend consteval auto operator/(U1, reference)
+   {
+-    return {};
++    return detail::reference_t<get_quantity_spec(U1{}) / Q{}, U1{} / U{}>{};
+   }
+
+-  [[nodiscard]] friend consteval detail::reference_t<inverse(Q{}), inverse(U{})> inverse(reference) { return {}; }
++  [[nodiscard]] friend consteval auto inverse(reference)
++  {
++    return detail::reference_t<inverse(Q{}), inverse(U{})>{};
++  }
+
+   /**
+    * @brief Computes the value of a reference raised to the `Num/Den` power
+@@ -145,9 +148,9 @@ struct reference {
+    */
+   template<std::intmax_t Num, std::intmax_t Den = 1>
+     requires(Den != 0)
+-  [[nodiscard]] friend consteval detail::reference_t<pow<Num, Den>(Q{}), pow<Num, Den>(U{})> pow(reference)
++  [[nodiscard]] friend consteval auto pow(reference)
+   {
+-    return {};
++    return detail::reference_t<pow<Num, Den>(Q{}), pow<Num, Den>(U{})>{};
+   }
+
+   /**
+@@ -157,7 +160,10 @@ struct reference {
+    *
+    * @return The result of computation
+    */
+-  [[nodiscard]] friend consteval detail::reference_t<sqrt(Q{}), sqrt(U{})> sqrt(reference) { return {}; }
++  [[nodiscard]] friend consteval auto sqrt(reference)
++  {
++    return detail::reference_t<sqrt(Q{}), sqrt(U{})>{};
++  }
+
+   /**
+    * @brief Computes the cubic root of a reference
+@@ -166,7 +172,10 @@ struct reference {
+    *
+    * @return The result of computation
+    */
+-  [[nodiscard]] friend consteval detail::reference_t<cbrt(Q{}), cbrt(U{})> cbrt(reference) { return {}; }
++  [[nodiscard]] friend consteval auto cbrt(reference)
++  {
++    return detail::reference_t<cbrt(Q{}), cbrt(U{})>{};
++  }
+ };
+
+
+diff --git a/src/core/include/mp-units/framework/symbolic_expression.h b/src/core/include/mp-units/framework/symbolic_expression.h
+index e5fd81fc0..7c9d0070f 100644
+--- a/src/core/include/mp-units/framework/symbolic_expression.h
++++ b/src/core/include/mp-units/framework/symbolic_expression.h
+@@ -387,7 +387,7 @@ struct expr_less_impl<T, power<T, Ints...>, Pred> : std::true_type {};
+
+ template<typename T, int... Ints1, int... Ints2, template<typename, typename> typename Pred>
+ struct expr_less_impl<power<T, Ints1...>, power<T, Ints2...>, Pred> :
+-    std::bool_constant<ratio{Ints1...} < ratio{Ints2...}> {};
++    std::bool_constant<(ratio{Ints1...} < ratio{Ints2...})> {};
+
+ /**
+  * @brief Compares two types with a given predicate
+diff --git a/src/core/include/mp-units/framework/unit_definitions.h b/src/core/include/mp-units/framework/unit_definitions.h
+index b0275f1b7..111afff9f 100644
+--- a/src/core/include/mp-units/framework/unit_definitions.h
++++ b/src/core/include/mp-units/framework/unit_definitions.h
+@@ -218,7 +218,7 @@ struct unit_interface {
+   template<Unit Lhs, Unit Rhs>
+   [[nodiscard]] friend MP_UNITS_CONSTEVAL_HACK Unit auto operator*(Lhs lhs, Rhs rhs)
+   {
+-    return expr_multiply<derived_unit, one>(lhs, rhs);
++    return expr_multiply<derived_unit, struct one>(lhs, rhs);
+   }
+
+   /**
+@@ -229,7 +229,7 @@ struct unit_interface {
+   template<Unit Lhs, Unit Rhs>
+   [[nodiscard]] friend MP_UNITS_CONSTEVAL_HACK Unit auto operator/(Lhs lhs, Rhs rhs)
+   {
+-    return expr_divide<derived_unit, one>(lhs, rhs);
++    return expr_divide<derived_unit, struct one>(lhs, rhs);
+   }
+
+   template<Unit Lhs, Unit Rhs>
+@@ -727,7 +727,7 @@ struct common_unit final : decltype(detail::common_unit_scaled_result<U1, U2, Re
+ namespace detail {
+
+ template<typename... Expr>
+-struct derived_unit_impl : detail::unit_interface, detail::expr_fractions<one, Expr...> {
++struct derived_unit_impl : detail::unit_interface, detail::expr_fractions<struct one, Expr...> {
+   using _base_type_ = derived_unit_impl;  // exposition only
+ };
+
+diff --git a/src/systems/include/mp-units/systems/si/prefixes.h b/src/systems/include/mp-units/systems/si/prefixes.h
+index 61d5671b9..66dd160a0 100644
+--- a/src/systems/include/mp-units/systems/si/prefixes.h
++++ b/src/systems/include/mp-units/systems/si/prefixes.h
+@@ -64,30 +64,30 @@ template<PrefixableUnit U> requires(!std::is_const_v<U>) struct quetta_ final :
+
+ MP_UNITS_EXPORT_BEGIN
+
+-template<PrefixableUnit auto U> constexpr quecto_<MP_UNITS_NTTP_HACK(decltype(U))> quecto;
+-template<PrefixableUnit auto U> constexpr ronto_<MP_UNITS_NTTP_HACK(decltype(U))> ronto;
+-template<PrefixableUnit auto U> constexpr yocto_<MP_UNITS_NTTP_HACK(decltype(U))> yocto;
+-template<PrefixableUnit auto U> constexpr zepto_<MP_UNITS_NTTP_HACK(decltype(U))> zepto;
+-template<PrefixableUnit auto U> constexpr atto_<MP_UNITS_NTTP_HACK(decltype(U))> atto;
+-template<PrefixableUnit auto U> constexpr femto_<MP_UNITS_NTTP_HACK(decltype(U))> femto;
+-template<PrefixableUnit auto U> constexpr pico_<MP_UNITS_NTTP_HACK(decltype(U))> pico;
+-template<PrefixableUnit auto U> constexpr nano_<MP_UNITS_NTTP_HACK(decltype(U))> nano;
+-template<PrefixableUnit auto U> constexpr micro_<MP_UNITS_NTTP_HACK(decltype(U))> micro;
+-template<PrefixableUnit auto U> constexpr milli_<MP_UNITS_NTTP_HACK(decltype(U))> milli;
+-template<PrefixableUnit auto U> constexpr centi_<MP_UNITS_NTTP_HACK(decltype(U))> centi;
+-template<PrefixableUnit auto U> constexpr deci_<MP_UNITS_NTTP_HACK(decltype(U))> deci;
+-template<PrefixableUnit auto U> constexpr deca_<MP_UNITS_NTTP_HACK(decltype(U))> deca;
+-template<PrefixableUnit auto U> constexpr hecto_<MP_UNITS_NTTP_HACK(decltype(U))> hecto;
+-template<PrefixableUnit auto U> constexpr kilo_<MP_UNITS_NTTP_HACK(decltype(U))> kilo;
+-template<PrefixableUnit auto U> constexpr mega_<MP_UNITS_NTTP_HACK(decltype(U))> mega;
+-template<PrefixableUnit auto U> constexpr giga_<MP_UNITS_NTTP_HACK(decltype(U))> giga;
+-template<PrefixableUnit auto U> constexpr tera_<MP_UNITS_NTTP_HACK(decltype(U))> tera;
+-template<PrefixableUnit auto U> constexpr peta_<MP_UNITS_NTTP_HACK(decltype(U))> peta;
+-template<PrefixableUnit auto U> constexpr exa_<MP_UNITS_NTTP_HACK(decltype(U))> exa;
+-template<PrefixableUnit auto U> constexpr zetta_<MP_UNITS_NTTP_HACK(decltype(U))> zetta;
+-template<PrefixableUnit auto U> constexpr yotta_<MP_UNITS_NTTP_HACK(decltype(U))> yotta;
+-template<PrefixableUnit auto U> constexpr ronna_<MP_UNITS_NTTP_HACK(decltype(U))> ronna;
+-template<PrefixableUnit auto U> constexpr quetta_<MP_UNITS_NTTP_HACK(decltype(U))> quetta;
++template<PrefixableUnit auto U> constexpr quecto_<MP_UNITS_NTTP_HACK(decltype(U))> quecto{};
++template<PrefixableUnit auto U> constexpr ronto_<MP_UNITS_NTTP_HACK(decltype(U))> ronto{};
++template<PrefixableUnit auto U> constexpr yocto_<MP_UNITS_NTTP_HACK(decltype(U))> yocto{};
++template<PrefixableUnit auto U> constexpr zepto_<MP_UNITS_NTTP_HACK(decltype(U))> zepto{};
++template<PrefixableUnit auto U> constexpr atto_<MP_UNITS_NTTP_HACK(decltype(U))> atto{};
++template<PrefixableUnit auto U> constexpr femto_<MP_UNITS_NTTP_HACK(decltype(U))> femto{};
++template<PrefixableUnit auto U> constexpr pico_<MP_UNITS_NTTP_HACK(decltype(U))> pico{};
++template<PrefixableUnit auto U> constexpr nano_<MP_UNITS_NTTP_HACK(decltype(U))> nano{};
++template<PrefixableUnit auto U> constexpr micro_<MP_UNITS_NTTP_HACK(decltype(U))> micro{};
++template<PrefixableUnit auto U> constexpr milli_<MP_UNITS_NTTP_HACK(decltype(U))> milli{};
++template<PrefixableUnit auto U> constexpr centi_<MP_UNITS_NTTP_HACK(decltype(U))> centi{};
++template<PrefixableUnit auto U> constexpr deci_<MP_UNITS_NTTP_HACK(decltype(U))> deci{};
++template<PrefixableUnit auto U> constexpr deca_<MP_UNITS_NTTP_HACK(decltype(U))> deca{};
++template<PrefixableUnit auto U> constexpr hecto_<MP_UNITS_NTTP_HACK(decltype(U))> hecto{};
++template<PrefixableUnit auto U> constexpr kilo_<MP_UNITS_NTTP_HACK(decltype(U))> kilo{};
++template<PrefixableUnit auto U> constexpr mega_<MP_UNITS_NTTP_HACK(decltype(U))> mega{};
++template<PrefixableUnit auto U> constexpr giga_<MP_UNITS_NTTP_HACK(decltype(U))> giga{};
++template<PrefixableUnit auto U> constexpr tera_<MP_UNITS_NTTP_HACK(decltype(U))> tera{};
++template<PrefixableUnit auto U> constexpr peta_<MP_UNITS_NTTP_HACK(decltype(U))> peta{};
++template<PrefixableUnit auto U> constexpr exa_<MP_UNITS_NTTP_HACK(decltype(U))> exa{};
++template<PrefixableUnit auto U> constexpr zetta_<MP_UNITS_NTTP_HACK(decltype(U))> zetta{};
++template<PrefixableUnit auto U> constexpr yotta_<MP_UNITS_NTTP_HACK(decltype(U))> yotta{};
++template<PrefixableUnit auto U> constexpr ronna_<MP_UNITS_NTTP_HACK(decltype(U))> ronna{};
++template<PrefixableUnit auto U> constexpr quetta_<MP_UNITS_NTTP_HACK(decltype(U))> quetta{};
+ // clang-format on
+
+ MP_UNITS_EXPORT_END

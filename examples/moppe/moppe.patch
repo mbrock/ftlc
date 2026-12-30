@@ -1,0 +1,92 @@
+diff --git a/moppe/game/programming_terminal.cc b/moppe/game/programming_terminal.cc
+index 750f55a..2397472 100644
+--- a/moppe/game/programming_terminal.cc
++++ b/moppe/game/programming_terminal.cc
+@@ -2008,7 +2008,7 @@ namespace moppe::game {
+                               std::string_view s,
+                               DisplayColor color,
+                               points_t size = 13.f * u::pt,
+-                              Align align = Align::Left) {
++                              Align align = render::TextAlign::Left) {
+         if (font)
+           font->draw (text,
+                       points_value (x),
+diff --git a/moppe/game/riga_sites.cc b/moppe/game/riga_sites.cc
+index 94ff2fe..93e922f 100644
+--- a/moppe/game/riga_sites.cc
++++ b/moppe/game/riga_sites.cc
+@@ -470,7 +470,7 @@ namespace moppe::game {
+             }
+           }
+         std::ranges::stable_sort (
+-          options, {}, &decltype (options)::value_type::first);
++          options, {}, [] (const auto& option) { return option.first; });
+         for (const auto& [run, start] : options) {
+           const auto lane = s.land.roads->nearest (start);
+           const auto dir = direction_of (gate - start);
+diff --git a/moppe/game/sauna_room.cc b/moppe/game/sauna_room.cc
+index fb02c28..5edf74f 100644
+--- a/moppe/game/sauna_room.cc
++++ b/moppe/game/sauna_room.cc
+@@ -225,7 +225,7 @@ namespace moppe::game {
+       mark = visit;
+       return A::none;
+     }
+-    const auto decide = [&] (Beat next, A what = A::none) {
++    const auto decide = [&] (Beat next, A what = SaunaIntent::none) {
+       beat = next;
+       mark = visit;
+       return what;
+diff --git a/moppe/game/scan.cc b/moppe/game/scan.cc
+index 4f6fb6d..c61ecb1 100644
+--- a/moppe/game/scan.cc
++++ b/moppe/game/scan.cc
+@@ -230,9 +230,10 @@ namespace moppe::game {
+       constexpr radians_t turn = 2.0f * std::numbers::pi_v<float> * u::rad;
+       const int segments =
+         std::clamp (int (std::ceil (4.f * meters_value (r))), 72, 240);
++      constexpr auto bands = std::size (profile);
+       const auto slice = [&] (radians_t angle) {
+         const auto dx = libm::cos (angle), dz = libm::sin (angle);
+-        std::array<position_t, std::size (profile)> row;
++        std::array<position_t, bands> row;
+         for (std::size_t j = 0; j < row.size (); ++j) {
+           const auto radius = std::max (meters_t {}, r + profile[j].offset);
+           const auto at = o + plan_displacement (radius * dx, radius * dz);
+diff --git a/moppe/terrain/noise.cc b/moppe/terrain/noise.cc
+index 054c85f..31712f0 100644
+--- a/moppe/terrain/noise.cc
++++ b/moppe/terrain/noise.cc
+@@ -33,7 +33,7 @@ namespace moppe::terrain {
+       return value * value * value * (value * (value * 6.0f - 15.0f) + 10.0f);
+     }
+
+-    float lerp (float a, float b, float amount) {
++    float noise_lerp (float a, float b, float amount) {
+       return a + amount * (b - a);
+     }
+
+@@ -136,8 +136,8 @@ namespace moppe::terrain {
+     const int ba = m_permutation[m_permutation[xj] + yi];
+     const int bb = m_permutation[m_permutation[xj] + yj];
+
+-    return lerp (lerp (gradient (aa, xf, yf), gradient (ba, xf - 1.0f, yf), u),
+-                 lerp (gradient (ab, xf, yf - 1.0f),
++    return noise_lerp (noise_lerp (gradient (aa, xf, yf), gradient (ba, xf - 1.0f, yf), u),
++                 noise_lerp (gradient (ab, xf, yf - 1.0f),
+                        gradient (bb, xf - 1.0f, yf - 1.0f),
+                        u),
+                  v);
+diff --git a/moppe/terrain/stream_power_evolution.cc b/moppe/terrain/stream_power_evolution.cc
+index 50522e8..d9225f2 100644
+--- a/moppe/terrain/stream_power_evolution.cc
++++ b/moppe/terrain/stream_power_evolution.cc
+@@ -59,7 +59,7 @@ namespace moppe::terrain {
+         if (!isfinite (value) || value < SedimentThickness::zero ())
+           throw std::invalid_argument (
+             "initial sediment must be finite and non-negative");
+-      return { sediment.begin (), sediment.end () };
++      return std::vector<SedimentThickness> (sediment.begin (), sediment.end ());
+     }
+
+     void
