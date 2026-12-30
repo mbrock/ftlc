@@ -5150,7 +5150,35 @@ Stmt* Parser::cond_body() {
     return s;
 }
 
+Stmt* Parser::take_ready_body() {
+    // Only adopt a tree when the surrounding context adds no conversions,
+    // cleanup, contracts or diagnostic work to the return statement.
+    if (!cxx() || !fn_ || !is(Tok::LBrace) || live_.size() != live_floor_ || post_exit_ || ret_slot_
+        || dtor_fn_ || no_odr_use_fn_ || stmt_expr_level_ >= 0 || fn_->ret_by_auto || view_on_
+        || nest_depth_ + 2 > max_nest_depth || stack_low()) return nullptr;
+    auto& ready = body_ranges_[(pos_ - user_start_) / body_range].ready;
+    auto it = std::lower_bound(ready.begin(), ready.end(), pos_, [](const auto& b, usize at) { return b.first < at; });
+    if (it == ready.end() || it->first != pos_ || !it->second) return nullptr;
+    Stmt* b = it->second;
+    if (b->clist().empty()) {
+        if (pos_ + 1 >= peek_limit() || peek(1).kind != Tok::RBrace) return nullptr;
+        pos_ += 2;
+    } else {
+        const Expr* e = b->clist()[0]->expr;
+        const Token& v = peek(2);
+        if (fn_->ty->base != e->ty || peek(1).kind != Tok::KwReturn || peek(1).suffix || peek(3).kind != Tok::Semi
+            || peek(4).kind != Tok::RBrace || pos_ + 4 >= peek_limit()) return nullptr;
+        if (e->ty == int_type ? v.kind != Tok::IntLit || v.suffix || v.ival != e->ival
+                              : v.kind != (e->ival ? Tok::KwTrue : Tok::KwFalse)) return nullptr;
+        pos_ += 5;
+    }
+    it->second = nullptr;
+    return b;
+}
+
 Stmt* Parser::body_block() {
+    if (group_has(pos_, ReadyBody))
+        if (Stmt* b = take_ready_body()) return b;
     u32 save = cond_body_depth_, save_decl = cond_decl_depth_;
     cond_body_depth_ = depth() + 1, cond_decl_depth_ = depth();
     Stmt* b = block();

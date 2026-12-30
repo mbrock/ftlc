@@ -6199,8 +6199,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     };
     MoveSource move_source(Expr* e);
     Stmt* return_stmt(SrcLoc loc);
-    // Syntax is shared by all instantiations. No resolved names, types or
-    // mutable AST nodes may escape into these per-token-range buffers.
+    // Syntax is shared by all instantiations. A finished AST, unlike the
+    // syntax, is mutable and can be claimed by only one definition.
     struct BodyOp {
         Tok token;
         ExprKind binary;
@@ -6213,16 +6213,18 @@ class Parser : TokenCursor, ParseState, SoftState {
     struct BodyRange {
         Vec<ReturnBody> bodies;
         Vec<BodyOp> ops;
+        Vec<Pair<u32, Stmt*>> ready;
     };
     static constexpr usize body_range = 4096;
     Vec<BodyRange> body_ranges_;
-    enum : u8 { NoCoroutine = 1, NoPack = 2, SimpleCondition = 4 };
+    enum : u8 { NoCoroutine = 1, NoPack = 2, SimpleCondition = 4, ReadyBody = 8 };
     Vec<u8> group_flags_;
     bool group_has(usize open, u8 flag) const {
         usize i = open - user_start_;
         return i < group_flags_.size() && (group_flags_[i] & flag);
     }
     void parse_body_syntax();
+    Stmt* take_ready_body();
     Expr* prepared_return();
     Expr* bind_body_expr(const BodyOp* ops, u8 root);
     __attribute__((noinline)) void mark_musttail_return(Expr* e, SrcLoc loc);

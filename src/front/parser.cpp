@@ -34,12 +34,48 @@ void Parser::parse_body_syntax() {
             if (closes(t.kind) && !stack.empty()) {
                 usize open = take_back(stack);
                 if (u8(tokens[open].kind) + 1 != u8(t.kind)) stack.clear();
-                else if (t.kind == Tok::RBrace && coroutine <= open) group_flags_[open - user_start_] = NoCoroutine;
+                else if (t.kind == Tok::RBrace && coroutine <= open) group_flags_[open - user_start_] |= NoCoroutine;
                 else if (t.kind == Tok::RParen)
                     group_flags_[open - user_start_] = (pack <= open ? NoPack : 0) | (init <= open ? SimpleCondition : 0);
             }
             if (opens(t.kind)) stack.push_back(i);
-            if (t.kind != Tok::LBrace || i + 4 >= prog_end_ || tokens[i + 1].kind != Tok::KwReturn) continue;
+            if (t.kind != Tok::LBrace || i + 1 >= prog_end_) continue;
+            bool empty = tokens[i + 1].kind == Tok::RBrace && i > user_start_
+                && (tokens[i - 1].kind == Tok::RParen || tokens[i - 1].kind == Tok::KwConst
+                    || tokens[i - 1].kind == Tok::KwNoexcept);
+            if (!empty && (i + 4 >= prog_end_ || tokens[i + 1].kind != Tok::KwReturn)) continue;
+            // These bodies need no name lookup or interning. The ordinary
+            // AST allocator is shared, including Stmt::list_slow(), so use
+            // the worker's thread arena for the entire tree.
+            Type* literal = nullptr;
+            if (!empty && tokens[i + 3].kind == Tok::Semi && tokens[i + 4].kind == Tok::RBrace) {
+                const Token& v = tokens[i + 2];
+                if (v.kind == Tok::IntLit && !v.suffix && u64(v.ival) <= 0x7fffffff) literal = int_type;
+                if (v.kind == Tok::KwTrue || v.kind == Tok::KwFalse) literal = bool_type;
+            }
+            if (empty || literal) {
+                Stmt* b = arena().make<Stmt>();
+                b->kind = StmtKind::Block;
+                b->is_default = true;
+                b->loc = t.loc();
+                b->items = arena().make<Vec<Stmt*>>();
+                if (literal) {
+                    const Token& v = tokens[i + 2];
+                    Expr* e = arena().make<Expr>();
+                    e->kind = ExprKind::Int;
+                    e->ty = literal;
+                    e->loc = v.loc();
+                    e->ival = literal == int_type ? v.ival : v.kind == Tok::KwTrue;
+                    Stmt* r = arena().make<Stmt>();
+                    r->kind = StmtKind::Return;
+                    r->loc = tokens[i + 1].loc();
+                    r->expr = e;
+                    b->items->push_back(r);
+                }
+                out.ready.push_back({u32(i), b});
+                group_flags_[i - user_start_] |= ReadyBody;
+                continue;
+            }
             // Bound speculative work and recursion. Leave ambiguous '<',
             // casts, calls and declarations to the context-sensitive parser.
             usize start = i + 2, end = min(prog_end_, start + 64);

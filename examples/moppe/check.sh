@@ -72,6 +72,10 @@ done
 # associativity, precedence, parameter packs and an if with an initializer.
 cat > "$tmp/bodies.cpp" <<'EOF'
 struct Point { int x, y; };
+void noop() {}
+template<class T> constexpr T constant() { return 37; }
+static_assert(constant<int>() == 37 && constant<bool>() && constant<long>() == 37);
+bool truth() { return true; }
 template<class T> constexpr T calc(T a, T b) { return a - b * 2 - 1; }
 static_assert(calc(17, 3) == 10 && calc(23L, 4L) == 14);
 int sum(int a, int b) { return a + b; }
@@ -82,6 +86,8 @@ for i in {1..600}; do
 done >> "$tmp/bodies.cpp"
 cat >> "$tmp/bodies.cpp" <<'EOF'
 int main() {
+    noop();
+    if (!truth()) return 2;
     Point p{13, 4};
     if (int x = forward_sum(f1(p), f600(p)); x != 611) return 1;
     return f311(p) != 316;
