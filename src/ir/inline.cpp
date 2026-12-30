@@ -2938,9 +2938,9 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 collect();
             }
             inline_call_sites(f, cs);
+            rescan(calls.position(&f));
+            f.late_size = 0;
         });
-        for (usize k = 0; k < m.funcs.size(); ++k)
-            if (m.funcs[k]->late_size) rescan(k), m.funcs[k]->late_size = 0;
         any |= !lates.empty();
     }
     if (!any) return false;
