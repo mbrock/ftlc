@@ -2595,7 +2595,19 @@ bool Parser::sole_viable(Func* f, const Vec<Expr*>& args, const char* what, bool
     for (usize i = n; i < visible; ++i)
         if (i < self || i - self >= f->defaults.size() || !f->defaults[i - self]) return false;
     for (usize i = 0; i < n && i < visible; ++i) {
-        ConvSeq q = conv_seq(f, ps[first + i], args[i + skip], i < self, false, false);
+        Type* p = ps[first + i];
+        Expr* a = args[i + skip];
+        // A sole candidate needs viability, not a rank. The implicit object
+        // and a non-volatile copy of the same class bind directly.
+        if ((i < self || (p->kind == TypeKind::Ref && p->copy_in)) && a->ty->is_class() && p->base
+            && a->ty->sd == p->base->sd && !verify_memos()) {
+            if (i < self) continue;
+            if (p->base->is_class() && cxx() && !f->runtime
+                && !a->ty->mem_of && a->kind != ExprKind::InitList && a->kind != ExprKind::FuncRef
+                && a->kind != ExprKind::Desig && !is_function_wrapper(p->base) && !is_rt_scalar(a->ty) && !obj_vol(a))
+                continue;
+        }
+        ConvSeq q = conv_seq(f, p, a, i < self, false, false);
         if (!q.viable() || (q.kind == ConvSeq::Ellipsis && !in_runtime())) return false;
     }
     return true;
@@ -5105,13 +5117,16 @@ bool Parser::fixed_param(TemplateDef* td, usize i) {
 
 bool Parser::ruled_out(TemplateDef* td, const Vec<Expr*>& args) {
     if (!td->pattern || td->pattern->kind != TypeKind::Func) return false;
+    const auto& ps = td->pattern->params;
+    // Check arity even for fully dependent patterns. A pack can shift the
+    // remaining parameters, so leave those and diagnostic probes to deduction.
+    usize n = args.size();
+    bool missing = n < ps.size() && (n >= td->pattern_defaults.size() || !td->pattern_defaults[n]);
+    if ((n > ps.size() && !td->pattern->variadic && (ps.empty() || !find_pack(ps.back())))
+        || (missing && !(n + 1 == ps.size() && find_pack(ps.back()))))
+        return !why_ && none_of(ps, [](Type* p) { return find_pack(p) != nullptr; });
     fixed_param(td, 0);
     if (td->fixed_params == 1u << 31) return false;
-    const auto& ps = td->pattern->params;
-    if (args.size() > ps.size() && !td->pattern->variadic && !(!ps.empty() && find_pack(ps.back()))) return false;
-    if (args.size() < ps.size() && (ps.size() > td->pattern_defaults.size() || !td->pattern_defaults[args.size()])
-        && !(args.size() + 1 == ps.size() && find_pack(ps.back())))
-        return false;
     for (usize i = 0; i < args.size() && i < ps.size(); ++i)
         if (fixed_param(td, i) && !is_dependent(args[i]->ty) && !converts_memoized(td, i, args[i], ps[i]))
             return true;
