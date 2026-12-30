@@ -207,6 +207,9 @@ struct VBase {
 
 struct MethodList {
     ThinVec<Func*> vec;
+    // A member template cannot be a copy or move operation. Keep an upper
+    // bound on the ordinary prefix even as specializations accumulate.
+    u32 ordinary_end = 0, previous_end = 0;
     struct End {};
     struct Iter {
         using value_type = Func*;
@@ -230,7 +233,19 @@ struct MethodList {
     usize size() const { return vec.size(); }
     bool empty() const { return vec.empty(); }
     Func* operator[](usize i) const { return vec[i]; }
-    void push_back(Func* f) { vec.push_back(f); }
+    void push_back(Func* f) {
+        previous_end = ordinary_end;
+        vec.push_back(f);
+        ordinary_end = u32(vec.size());
+    }
+    void finish_template(Func* f) {
+        if (!vec.empty() && vec.back() == f) ordinary_end = previous_end;
+    }
+    ListRef<Func*> special_candidates() const {
+        ListRef<Func*> r(vec);
+        r.n = min(r.n, usize(ordinary_end));
+        return r;
+    }
     void pop_back() { vec.pop_back(); }
     struct AllIter {
         Iter it;
@@ -239,8 +254,9 @@ struct MethodList {
         AllIter& operator++();
         bool operator==(End) const { return !m; }
     };
-    struct All { const MethodList* l; AllIter begin() const; End end() const { return {}; } };
-    All all() const { return {this}; }
+    struct All { Iter first; AllIter begin() const; End end() const { return {}; } };
+    All all() const { return {begin()}; }
+    All special_overloads() const { return {{&vec, 0, ordinary_end}}; }
 };
 
 enum SpecialMemberBit : u8 { SmCopyCtor = 1, SmCopyAssign = 2, SmMoveCtor = 4, SmCtor = 8, SmMoveAssign = 16 };
@@ -758,7 +774,7 @@ inline MethodList::AllIter& MethodList::AllIter::operator++() {
     return *this;
 }
 inline MethodList::AllIter MethodList::All::begin() const {
-    AllIter a{l->begin(), l->empty() ? nullptr : l->vec[0]};
+    AllIter a{first, first == End{} ? nullptr : *first};
     return a.m || a.it == End{} ? a : ++a;
 }
 

@@ -6803,6 +6803,7 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
         td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
         f->on_placeholders = pattern_undo.v && any_dependent(args);
         f->tmpl_inst = true;
+        if (!f->next_overload) td->owner->sd->methods.finish_template(f);
         f->inst_of = td;
         return leave(f);
     }
@@ -10412,7 +10413,7 @@ bool Parser::implicit_assign_deleted(Type* t, bool move, bool raw) {
     if (sd->sm.del(SmCopyAssign) && !move) return true;
     if (sd->sm.del(SmMoveAssign) && (move || sd->is_closure)) return true;
     bool move_assign = false;
-    for (Func* m : sd->methods.all())
+    for (Func* m : sd->methods.special_overloads())
         if (m->ty && m->ty->kind == TypeKind::Func && !m->is_ctor && !m->tmpl_inst
             && m->ty->params.size() == m->hidden + 1u && m->method == S_assign && m->ref_qual != 2) {
             Type* p = m->ty->params[m->hidden];

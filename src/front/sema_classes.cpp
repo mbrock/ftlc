@@ -90,7 +90,7 @@ static u8 sm_bit(SpecialMember k) {
 }
 static u8 special_kinds(const StructDef* sd, bool user_only) {
     u8 r = 0;
-    for (Func* m : sd->methods)
+    for (Func* m : sd->methods.special_candidates())
         if (!(user_only && m->implicit)) r |= u8(1u << u8(special_member_kind(sd, m)));
     return r & u8(~1u);
 }
@@ -6406,7 +6406,7 @@ bool Parser::special_part_hidden(StructDef* sd, Type* t, bool construct, bool mv
                                 : (mv ? SpecialMember::MoveAssign : SpecialMember::CopyAssign);
     if (mv && !has_kind(special_kinds(t->sd, true), k) && no_implicit_move(t->sd))
         k = construct ? SpecialMember::CopyCtor : SpecialMember::CopyAssign;
-    for (Func* f : t->sd->methods)
+    for (Func* f : t->sd->methods.special_candidates())
         if (!f->implicit && special_member_kind(t->sd, f) == k && f->access >= min_access) return true;
     return false;
 }
