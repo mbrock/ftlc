@@ -8,6 +8,10 @@ namespace Ftl {
 Program Parser::run() {
     if (has_exc_) init_exceptions();
     install_diag_context();
+    // C records callback IDs and queues address-taken bodies in each unit.
+    // Wait for the full target set before building the dispatch switches.
+    // C++ and mixed links still need per-unit template instantiation.
+    defer_dispatchers_ = tu_main_lines_ && !unit_langs_ && !cxx();
     while (peek().kind != Tok::Eof) {
         if (tu_main_lines_) {
             if (peek().kind == Tok::Ident && peek().sym == sym_tu_end_) {
@@ -29,6 +33,7 @@ Program Parser::run() {
         else top_level();
     }
     lib_prefix_ = false;
+    if (exchange(defer_dispatchers_, false)) drain_lazy();
     if (debug_env().demand_all && lx_.lib_load) [[unlikely]] {
         Vec<u32> keys;
         library_demand_keys(lx_.lib_load, keys);

@@ -3563,6 +3563,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     };
     UnorderedMap<String, Vec<MfpBase>> mfp_bases_;
     OrderedMap<String, FpInfo> fp_dispatchers_;
+    bool defer_dispatchers_ = false;
     UnorderedMap<String, Type*> fn_wrappers_, undefined_wrappers_;
     UnorderedSet<StructDef*> fn_wrapper_types_;
     UnorderedSet<StructDef*> move_only_wrappers_;

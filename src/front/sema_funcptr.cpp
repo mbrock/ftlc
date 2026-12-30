@@ -1624,6 +1624,7 @@ void Parser::warn_fp_casts() {
 }
 
 bool Parser::build_fn_dispatchers() {
+    if (defer_dispatchers_) return false;
     bool changed = build_callable_manager();
     auto bare = [&](Type* t) {
         Override c_enums(c_enum_keys_, true);
