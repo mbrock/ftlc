@@ -6,7 +6,7 @@ Ninja supplies the source list and builds the shaders and snapshot header. The s
 
 ## Build the compiler
 
-Start at the root of this fork with an FTLC 0.5.6 release binary on PATH as `ftlc`. Use Bash and paths without spaces.
+Start at the root of this fork with an FTLC 0.5.8 release binary on PATH as `ftlc`. Use Bash and paths without spaces.
 
 ```bash
 export EXAMPLE=$PWD/examples/moppe FTLC=$PWD/build/ftlc
@@ -41,6 +41,12 @@ bash "$EXAMPLE/build.sh" build
 ```
 
 Use upstream mp-units for the Clang reference (`ninja -C build -j8 moppe`). Only the FTLC invocation uses `UNITS`. The patches target these exact revisions. The units patch incorporates the [Filnix experiment](https://github.com/mbrock/filnix/tree/3a0d967f80d30249ca1624b6959aa1eb37d78c45) and adapts constrained point projections and conversions. It is a game-specific compatibility patch, not a general replacement for mp-units: it relaxes projection constraints and leaves out external conversion overloads.
+
+## Benchmark a full rebuild
+
+From the prepared Moppe checkout, run `python3 "$EXAMPLE/benchmark.py" build`. The script uses the same `FTLC`, `HEADERS` and `UNITS` as `build.sh`. It disables FTLC's disk cache and verification instrumentation, discards one warmup, then reports three full builds and their column medians. `build` is compiler plus system link wall time, excluding Ninja preparation. Phase times cover only FTLC. Use `-j1` for a scaling control, or `--runs 5` for a longer sample.
+
+Compare the base and candidate compilers on the same idle machine, using the same game tree and bootstrap compiler. Report the median `build` at `-j8` and the affected phase. Check the frame below separately, outside the timed runs.
 
 ## Run and compare
 

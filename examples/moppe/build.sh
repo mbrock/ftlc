@@ -15,7 +15,7 @@ while IFS= read -r file; do
     esac
 done < <(awk '/ -c .*\.(cc|cxx|cpp|c)$/ {print $NF}' "$build/moppe.commands")
 echo "Compiling ${#sources[@]} sources in one invocation"
-time "$FTLC" --native-object -std=c++23 -O3 -ffp-contract=off -DNDEBUG \
+time "$FTLC" "${@:2}" --native-object -std=c++23 -O3 -ffp-contract=off -DNDEBUG \
     -DBOX3D_DOUBLE_PRECISION -DNANOARROW_IPC_WITH_ZSTD -DCORE_MATH_IGNORE_FLAGS \
     -DNXT_RT_ENABLE_TRACE=0 -DMOPPE_SOURCE_DIR=\"$PWD\" -DMOPPE_GPU_EVOLUTION \
     -I. -I"$HEADERS" -Inxt/src -Ithird_party/{box3d/src,box3d/include,nanoarrow,zstd} \
