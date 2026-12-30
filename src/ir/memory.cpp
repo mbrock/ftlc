@@ -874,7 +874,7 @@ static bool widen_slices(Vec<const LocalScan::Access*>& as, UnorderedMap<Inst*, 
         for (usize j = k; j < e; ++j) same &= as[j]->at == lo && as[j]->size == hi - lo;
         if (!same) {
             i32 w = hi - lo;
-            ok = (w == 4 || w == 8) && as[k]->size == w;
+            ok = ((w == 2 && as[k]->a->imm == 2) || w == 4 || w == 8) && as[k]->size == w;
             for (usize j = k; j < e && ok; ++j) {
                 const Access& x = *as[j];
                 Inst* i = x.i;
@@ -936,7 +936,9 @@ static bool split_mixed_width_accesses(Function& f, LocalScan& sc, bool small, b
     };
     for (auto& [aid, as] : acc) {
         Inst* a = as.front().a;
-        if (!small && a->imm >= 4 && f.blocks.size() <= 1000) {
+        // A two-byte local needs no field splitting. Even in a large
+        // function, a word store and byte reads can share one register.
+        if ((a->imm == 2 && as.size() <= 8) || (!small && a->imm >= 4 && f.blocks.size() <= 1000)) {
             sorted.clear();
             for (const Access& x : as) sorted.push_back(&x);
             if (widen_slices(sorted, widen)) continue;
@@ -1034,7 +1036,7 @@ static bool split_mixed_width_accesses(Function& f, LocalScan& sc, bool small, b
                 Inst* a = sc.slot[i->ops[0]->id];
                 i32 r = i32(sc.off[i->ops[0]->id]) - lo, size = i32(ty_size(i->mem));
                 Ty vt = w == 8 ? Ty::I64 : Ty::I32;
-                Inst* v = ob.load(vt, vt, ob.offset(a, lo));
+                Inst* v = ob.load(vt, int_of(w), ob.offset(a, lo));
                 sc.note(f, i, v, a, lo);
                 if (r) v = ob.make(Op::Shr, vt, {v, ob.constant(vt, 8 * r)});
                 if (vt == Ty::I64) v = ob.make(Op::Trunc, Ty::I32, {v});
