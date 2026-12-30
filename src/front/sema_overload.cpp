@@ -2650,6 +2650,18 @@ scan:
             if (i >= visible) q.kind = ConvSeq::Ellipsis;
             else q = obj ? conv_seq(f, ps[first + i], args[i + skip], true) : arg_seq(f, i + skip, ps[first + i]);
             viable = q.viable();
+            // A tentative converting constructor may fail when its dependent
+            // parameter is substituted. Check the actual reference binding
+            // before ranking competing class conversions.
+            if (q.kind == ConvSeq::User && !q.user && !obj && !f->is_ctor && !conv_ctor_depth_) {
+                Type* p = ps[first + i];
+                Expr* a = args[i + skip];
+                if (p->kind == TypeKind::Ref && !p->copy_in && p->base->is_class() && a->ty->is_class()
+                    && a->kind != ExprKind::InitList && has_member_templates_in(p->base)) {
+                    Override depth(conv_ctor_depth_, conv_ctor_depth_ + 1);
+                    viable = probe_convertible(collapse_ref(a->ty, is_rvalue(a) || a->xvalue), p);
+                }
+            }
             if (!viable && i == 0 && has_this(f) && !dropped && object_cv_dropped(f, args[skip]))
                 dropped = f, dropped_arg = 1, dropped_skip = skip;
         }
