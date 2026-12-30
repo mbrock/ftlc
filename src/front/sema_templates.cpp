@@ -441,7 +441,9 @@ TemplateDef* Parser::parse_template_header() {
             if (const ConceptDef* cd = constraint_concept_at(p.constraint_pos, c); cd && n > cd->td->params.size()
                 && none_of(cd->td->params, &TParamDef::is_pack))
                 fatal(toks_[c].loc(), "wrong number of template arguments (%zu, should be %zu)", n, cd->td->params.size());
-            p.is_type = true;
+            // A concept followed by auto constrains the deduced value type.
+            p.is_type = !is(Tok::KwAuto);
+            if (!p.is_type) p.type_pos = pos_++;
             if (accept(Tok::Ellipsis)) p.is_pack = pack_types_ = true;
         } else {
             p.type_pos = pos_;
@@ -452,7 +454,8 @@ TemplateDef* Parser::parse_template_header() {
                     if (e && toks_[e].kind == Tok::KwAuto) p.constraint_pos = pos_, p.type_pos = e;
                 }
             }
-            if (is(Tok::Ident) && any_of(td->params, [&](const TParamDef& q) {
+            if (p.constraint_pos) pos_ = p.type_pos + 1;
+            else if (is(Tok::Ident) && any_of(td->params, [&](const TParamDef& q) {
                     return q.is_type && q.sym == peek().sym;
                 }))
                 next();
