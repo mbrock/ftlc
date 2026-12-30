@@ -3073,6 +3073,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                     if (friend_ns >= 0) cur_ns_ = u32(friend_ns);
                     usize known = prog_.funcs.size();
                     Func* f = declare_func(fname, ft, dloc, params);
+                    if (f && !in_runtime() && (is_consteval || ds.is_consteval)) f->constexpr_kind = 3;
                     if (last_contracts_) [[unlikely]] declare_contracts(f, last_contracts_, params, redeclares(f, dloc));
                     if (deferred_rp && f) f->req_pos = u32(deferred_rp), deferred_constraints_[f] = {deferred_rp, params, 0, st};
                     declaration_attrs(f, member_from);
