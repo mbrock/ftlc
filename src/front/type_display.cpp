@@ -359,9 +359,9 @@ String Parser::pretty_name(const Func* f) const {
         }
         if (q < 2) return plain;
         ret = plain.substr(0, q - 1);
-        for (const char* kw : {"static ", "virtual ", "constexpr "})
+        for (const char* kw : {"static ", "virtual ", "constexpr ", "consteval "})
             if (ret.starts_with(kw)) ret = ret.substr(std::strlen(kw));
-        if (ret == "constexpr" || ret == "static" || ret == "virtual") return plain;
+        if (ret == "constexpr" || ret == "consteval" || ret == "static" || ret == "virtual") return plain;
     }
     String name(interner().name(f->name));
     String with;

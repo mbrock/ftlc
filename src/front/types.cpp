@@ -512,6 +512,7 @@ String pretty_function(const Func* f, const Func* outer, const String& decl, con
             + ">" + (f->mutable_lambda ? " mutable" : "");
     String s = f->is_static && f->cls ? "static " : f->is_virtual ? "virtual " : "";
     if (f->constexpr_kind == 2) s += "constexpr ";
+    if (f->constexpr_kind == 3) s += "consteval ";
     const Type* ret = f->ty->base;
     if (f->hidden && !f->params.empty() && f->ty->params[0]->kind == TypeKind::Ptr && ret->kind == TypeKind::Void
         && !(f->cls && !f->is_static && f->hidden == 1))
