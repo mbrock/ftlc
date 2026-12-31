@@ -6,7 +6,7 @@ Ninja supplies the source list and builds the shaders and snapshot header. The s
 
 ## Build the compiler
 
-Start at the root of this fork with an FTLC 0.5.8 release binary on PATH as `ftlc`. Use Bash and paths without spaces.
+Start at the root of this fork with an FTLC 0.5.9 release binary on PATH as `ftlc`. Use Bash and paths without spaces.
 
 ```bash
 export EXAMPLE=$PWD/examples/moppe FTLC=$PWD/build/ftlc
