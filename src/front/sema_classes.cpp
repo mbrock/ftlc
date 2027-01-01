@@ -6388,13 +6388,12 @@ bool Parser::implicit_copy_takes_const(Type* cls, bool assign) {
 }
 
 bool Parser::deleted_copy_member(StructDef* sd, bool construct, bool move) {
-    if (move) {
-        u8 kinds = special_kinds(sd, false);
-        if (has_kind(kinds, construct ? SpecialMember::MoveCtor : SpecialMember::MoveAssign)
-            || sd->sm.del(construct ? SmMoveCtor : SmMoveAssign) || !no_implicit_move(sd))
-            return sd->sm.del(construct ? SmMoveCtor : SmMoveAssign);
-    }
-    return sd->sm.del(construct ? SmCopyCtor : SmCopyAssign);
+    bool copy_deleted = sd->sm.del(construct ? SmCopyCtor : SmCopyAssign);
+    if (!move) return copy_deleted;
+    if (sd->sm.del(construct ? SmMoveCtor : SmMoveAssign)) return true;
+    // Whether a move falls back to copying only matters if the copy is deleted.
+    return copy_deleted && !has_kind(special_kinds(sd, false), construct ? SpecialMember::MoveCtor : SpecialMember::MoveAssign)
+        && no_implicit_move(sd);
 }
 
 bool Parser::special_part_hidden(StructDef* sd, Type* t, bool construct, bool mv, u8 min_access) {
@@ -6402,13 +6401,17 @@ bool Parser::special_part_hidden(StructDef* sd, Type* t, bool construct, bool mv
     if (!t->is_struct() || !t->sd || !t->sd->user_class) return false;
     if (auto it = befrienders_.find(plain_name(sd->name)); it != befrienders_.end() && std::ranges::contains(it->second, t->sd))
         return false;
-    SpecialMember k = construct ? (mv ? SpecialMember::MoveCtor : SpecialMember::CopyCtor)
-                                : (mv ? SpecialMember::MoveAssign : SpecialMember::CopyAssign);
-    if (mv && !has_kind(special_kinds(t->sd, true), k) && no_implicit_move(t->sd))
-        k = construct ? SpecialMember::CopyCtor : SpecialMember::CopyAssign;
-    for (Func* f : t->sd->methods)
-        if (!f->implicit && special_member_kind(t->sd, f) == k && f->access >= min_access) return true;
-    return false;
+    SpecialMember copy = construct ? SpecialMember::CopyCtor : SpecialMember::CopyAssign;
+    SpecialMember move = construct ? SpecialMember::MoveCtor : SpecialMember::MoveAssign;
+    bool hidden_copy = false;
+    for (Func* f : t->sd->methods) {
+        if (f->implicit || f->access < min_access) continue;
+        SpecialMember k = special_member_kind(t->sd, f);
+        if (mv && k == move) return true;
+        if (k == copy) hidden_copy = true;
+    }
+    // A user-declared copy already suppresses the implicit move.
+    return hidden_copy && (!mv || !has_kind(special_kinds(t->sd, true), move));
 }
 bool Parser::parts_hidden(StructDef* sd, bool construct, bool move) {
     return any_of(sd->bases, [&](const BaseSpec& b) { return special_part_hidden(sd, b.ty, construct, move, 2); })
@@ -6804,11 +6807,8 @@ Expr* Parser::copy_into(Expr* dst, Expr* src, SrcLoc loc, bool construct, InitKi
                 Type* p = m->ty->params[m->hidden];
                 if (p->kind == TypeKind::Ref && p->rref && p->base->is_struct() && p->base->sd == cls->sd) steal_buffers = true;
             }
-    bool no_move = false;
-    if (moving && !steal_buffers) {
-        no_move = no_implicit_move(cls->sd);
-        if (has_kind(special_kinds(cls->sd, false), construct ? SpecialMember::MoveCtor : SpecialMember::MoveAssign)) no_move = false;
-    }
+    bool no_move = moving && !steal_buffers && no_implicit_move(cls->sd)
+        && !has_kind(special_kinds(cls->sd, false), construct ? SpecialMember::MoveCtor : SpecialMember::MoveAssign);
     if (moving && !construct && !no_move && cxx() && implicit_assign_deleted(cls, true, true) && !implicit_assign_deleted(cls, false))
         no_move = true;
     if (moving && !no_move && cxx() && implicit_special_deleted(cls->sd, construct, true)) no_move = true, steal_buffers = false;

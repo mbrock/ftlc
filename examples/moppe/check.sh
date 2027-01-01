@@ -27,6 +27,7 @@ cat > "$tmp/main.cpp" <<'EOF'
 #include <iterator>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 extern "C" {
 #include "callback.h"
 using Fn = double (*)(long,long,long,long,long,long,long,double);
@@ -41,6 +42,23 @@ template<class T> consteval std::string_view name() { return __PRETTY_FUNCTION__
 static_assert(name<Tag>().starts_with("consteval std::string_view name() [with T = Tag"));
 using Reverse = std::array<int, 3>::reverse_iterator;
 static_assert(std::random_access_iterator<Reverse>);
+// A private copy blocks a fallback, but not a public move.
+struct PrivateCopy {
+private:
+    PrivateCopy(const PrivateCopy&) = default;
+    PrivateCopy& operator=(const PrivateCopy&) = default;
+};
+struct MoveOnly {
+    MoveOnly(const MoveOnly&) = delete;
+    MoveOnly& operator=(const MoveOnly&) = delete;
+    MoveOnly(MoveOnly&&) = default;
+    MoveOnly& operator=(MoveOnly&&) = default;
+};
+template<class T> struct Box { T value; };
+static_assert(!std::is_move_constructible_v<Box<PrivateCopy>>);
+static_assert(!std::is_move_assignable_v<Box<PrivateCopy>>);
+static_assert(std::is_move_constructible_v<Box<MoveOnly>>);
+static_assert(std::is_move_assignable_v<Box<MoveOnly>>);
 thread_local int value = 17;
 int main() {
     std::array<int, 3> values{2, 4, 9};
