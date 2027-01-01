@@ -4705,6 +4705,21 @@ Var* Parser::nttp_address_or_float_global(TemplateDef* td, usize i, Expr* e, usi
     return g;
 }
 
+// mp-units passes unit tags and quantity specifications as values. Prove
+// the whole hierarchy is stateless and has only implicit special members.
+// is_empty alone permits user constructors and [[no_unique_address]] fields.
+bool Parser::symbolic_tag(const Type* t) const {
+    if (!t->is_class() || !t->sd) return false;
+    const StructDef* s = t->sd;
+    if (!s->complete || s->lazy || !s->user_class || s->is_union || s->is_closure || s->polymorphic || s->lib_base
+        || !s->fields.empty() || !s->unnamed_bits.empty() || !s->vbases.empty() || s->inherit_ctors || !s->inherit_more.empty()
+        || s->sm.declared || s->sm.deleted || s->sm.constraint || s->dtor || s->dtor_hidden || s->deleted_members
+        || deleted_ctor_classes_.contains(s)
+        || any_of(s->methods, [](const Func* f) { return f->is_ctor && !f->implicit; })
+        || any_of(s->member_templates, &TemplateDef::is_ctor)) return false;
+    return std::ranges::all_of(s->bases, [&](const BaseSpec& b) { return !b.access && !b.is_virtual && symbolic_tag(b.ty); });
+}
+
 static bool structural(const Type* t) {
     while (t->kind == TypeKind::Array) t = t->base;
     if (t->is_owning()) return false;
@@ -4744,6 +4759,21 @@ Var* Parser::nttp_object(Type* ty, Expr* init, SrcLoc loc) {
         Vec<Expr*> args{init};
         if (init->kind == ExprKind::InitList) args = init->args();
         ty = ctad_deduce(ty, args, loc);
+    }
+    // Reuse the canonical zero image only for an already evaluated tag.
+    // Calls and temporaries still need constant evaluation, even for empty types.
+    if (init->kind == ExprKind::Var && init->var->global && init->var->is_const && init->var->const_agg
+        && init->var->has_init && !obj_vol(init) && ty == Types::unqual(init->ty) && ty == init->var->ty
+        && ty->size == 1 && init->var->crelocs().empty() && init->var->cdata().size() == 1 && !init->var->cdata()[0]
+        && symbolic_tag(ty)) {
+        const void* id = ty->sd;
+        String key(reinterpret_cast<const char*>(&id), sizeof id);
+        key += '\0';
+        if (auto it = nttp_objects_.find(key); it != nttp_objects_.end()) {
+            ++nttp_counter_;
+            fn_ = sv_fn;
+            return it->second;
+        }
     }
     if (!structural(ty)) fatal(loc, "'{}' cannot be a template argument: it is not a structural type", Types::display(ty));
     Var* g = nttp_global(ty, nullptr, 0);
@@ -11102,6 +11132,9 @@ Expr* Parser::gnu_type_trait(StringView name, SrcLoc loc) {
     if (base == "is_same_as") base = "is_same";
     else if (base == "is_convertible_to") base = "is_convertible";
     if (base == "is_same") return int_lit(ts.size() == 2 && same_type_exact(ts[0], ts[1]), bool_type, loc);
+    if (base == "is_trivially_constructible" && (ts.size() == 1 || (ts.size() == 2 && ts[1]->kind == TypeKind::Ref
+            && Types::unqual(ts[1]->base) == ts[0] && !((ref_cv(ts[1]) | ts[1]->base->cv) & Type::cv_volatile)))
+        && !ts[0]->cv && symbolic_tag(ts[0])) return int_lit(1, bool_type, loc);
     auto trivially_from = [&](bool ctor) {
         Type *to = ts[0], *from = ts[1];
         Expr* e = nullptr;

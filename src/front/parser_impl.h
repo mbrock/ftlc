@@ -1116,6 +1116,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool nttp_types_agree(TemplateDef* td, const Vec<TemplateDef*>* overloads, usize i);
     void type_value_arg(TemplateDef* td, const TParamDef* tp, TArg& a);
     static void nttp_convert(TArg& a, Type* dt);
+    bool symbolic_tag(const Type* t) const;
     Var* nttp_object(Type* ty, Expr* init, SrcLoc loc);
     Type* instantiate_class(TemplateDef* td, Vec<TArg> args);
     Type* char_string_alias(TemplateDef* td, const Vec<TArg>& args);

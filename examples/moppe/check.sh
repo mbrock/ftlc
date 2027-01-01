@@ -59,6 +59,22 @@ static_assert(!std::is_move_constructible_v<Box<PrivateCopy>>);
 static_assert(!std::is_move_assignable_v<Box<PrivateCopy>>);
 static_assert(std::is_move_constructible_v<Box<MoveOnly>>);
 static_assert(std::is_move_assignable_v<Box<MoveOnly>>);
+// Symbolic constants are often empty hierarchies, but empty does not
+// imply a trivial or even usable constructor.
+struct Unit {};
+struct Metre : Unit {};
+struct NoDefault { NoDefault() = delete; };
+struct InvalidUnit : NoDefault {};
+struct WithBody { constexpr WithBody() {} };
+struct WithField { [[no_unique_address]] WithBody value; };
+static_assert(__is_trivially_constructible(Metre, const Metre&));
+static_assert(!__is_trivially_constructible(NoDefault));
+static_assert(!__is_trivially_constructible(InvalidUnit));
+static_assert(!__is_trivially_constructible(WithField));
+constexpr Metre metre{};
+template<auto U> struct Symbol {};
+static_assert(std::is_same_v<Symbol<Metre{}>, Symbol<metre>>);
+static_assert(!std::is_same_v<Symbol<Unit{}>, Symbol<metre>>);
 thread_local int value = 17;
 int main() {
     std::array<int, 3> values{2, 4, 9};
