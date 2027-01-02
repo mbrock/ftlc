@@ -2972,6 +2972,14 @@ Expr* Parser::default_arg(Func* f, u32 pos, SrcLoc use) {
     Expr* e = is(Tok::LBrace) && cxx() ? initializer() : assignment();
     if (!is(Tok::Comma) && !is(Tok::RParen) && !is(Tok::Ellipsis))
         fatal(peek().loc(), "expected ',' or ')' but found '{}'", token_name(peek().kind));
+    // Default arguments belong to the call site. Explicit arguments never
+    // come here. Keep even a read with no caller: it may feed host storage.
+    if (auto* edit = parse_setup.edit_bodies; edit && pos > edit->first && pos_ == pos + 1u
+        && pos - edit->first < edit->tokens.size() && e->kind == ExprKind::Int && e->ty == int_type) {
+        const Token& t = edit->tokens[pos - edit->first];
+        if (t.kind == Tok::IntLit && !t.suffix && t.ival == e->ival && u64(t.ival) <= INT32_MAX)
+            edit->defaults.emplace_back(pos - edit->first, fn_);
+    }
     default_arg_fn_ = sv_daf;
     if (params_scope) pop_scope();
     pop_scope();

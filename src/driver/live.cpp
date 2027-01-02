@@ -3,6 +3,61 @@
 namespace Live {
 using namespace Ftl;
 
+// Lookup can change a call without changing any token in its caller.
+// Compare the bound operands too: a different conversion, a folded sizeof
+// or a failed requires-expression may leave no direct call to observe.
+// All identities here are ordinals in the guarded host, never addresses.
+struct BoundBody {
+    const Program& prog;
+    const UnorderedMap<Var*, usize>& globals;
+    Hasher h;
+
+    void expr(const Expr* e) {
+        for (; e; e = e->a) {
+            h.add_u64(u64(e->kind) | (u64(e->bit_offset) << 8) | (u64(e->bit_width) << 16) | (u64(e->in_union) << 24)
+                      | u64(e->b != nullptr) << 25 | u64(e->third() != nullptr) << 26 | u64(e->cargs().size()) << 32);
+            if (e->ty) h.add_u64(e->ty->word()).add_u64(u64(e->ty->size) | u64(e->ty->align) << 32);
+            if (e->kind == ExprKind::Call || e->kind == ExprKind::FuncRef) {
+                Func* f = e->fn;
+                while (f && f->link) f = f->link;
+                h.add_u64(f ? u64(f->id) + 1 : 0);
+            } else if (e->kind == ExprKind::Var) {
+                Var* v = e->var;
+                if (v->global) {
+                    while (v->alias) v = v->alias;
+                    auto it = globals.find(v);
+                    h.field(interner().name(v->name)).add_u64(it != globals.end() ? it->second : SIZE_MAX);
+                } else h.add_u64(u64(v->id));
+            } else if (e->kind == ExprKind::Str) h.field((*prog.strings)[e->ival]);
+            else if (e->kind == ExprKind::Syscall && (asm_kind(e) == AsmOp::Blob || asm_kind(e) == AsmOp::NakedBlob)) {
+                // Adding a string literal can also renumber inline assembly.
+                h.add_u64(u64(asm_kind(e))).add_u64(asm_arg(e) & asm_blob_dual);
+                h.field((*prog.strings)[asm_arg(e) & ~asm_blob_dual]);
+            } else h.add_u64(u64(e->ival));
+            if (e->b) expr(e->b);
+            if (e->third()) expr(e->third());
+            if (e->body_stmt()) stmt(e->body_stmt());
+            for (Expr* a : e->cargs()) expr(a);
+        }
+        h.add_u64(~u64{0});
+    }
+
+    void stmt(const Stmt* s) {
+        if (!s) return void(h.add_u64(~u64{0}));
+        h.add_u64(u64(s->kind));
+        if (s->kind == StmtKind::Case) h.add_u64(s->is_default).add_u64(u64(s->case_value));
+        if (s->kind == StmtKind::Label || s->kind == StmtKind::Goto) h.add_u64(u64(s->label));
+        if (s->kind == StmtKind::Decl && s->var) h.add_u64(u64(s->var->id));
+        expr(s->expr);
+        expr(s->step_expr());
+        stmt(s->init);
+        stmt(s->body);
+        stmt(s->else_stmt());
+        h.add_u64(s->clist().size());
+        for (Stmt* child : s->clist()) stmt(child);
+    }
+};
+
 // This index never leaves the edit session. Function and global ordinals are
 // local to a single parser checkpoint, not symbol names or a disk cache ABI.
 struct Build {
@@ -10,6 +65,7 @@ struct Build {
     Backend::LiveLink link;
     Vec<Func*> definitions, changed;
     Vec<Hash128> bodies;
+    Vec<Hash128> layouts;
     Vec<Pair<usize, usize>> closures;
     Hash128 declarations;
     Hasher inputs;
@@ -64,9 +120,13 @@ struct Build {
         function_start = 5 + index[2] * 3;
         global_start = function_start + index[3] * 3;
         usize end = global_start + index[4];
-        if (index.size() <= end || index[end] != index.size() - end || source.prefix.size() > index[3])
+        if (index.size() < end + 2 || index[end] != index.size() - end || source.prefix.size() > index[3]
+            || index[end + 1] > (index.size() - end - 2) / 2)
             fatal("--live: incomplete host index");
-        for (usize at = end + 1; at < index.size();) {
+        layouts.resize(index[end + 1]);
+        usize at = end + 2;
+        for (auto& h : layouts) h = {index[at], index[at + 1]}, at += 2;
+        while (at < index.size()) {
             Query q;
             if (index.size() - at < q.size() + 2) fatal("--live: incomplete query");
             for (u64& w : q) w = index[at++];
@@ -143,6 +203,10 @@ struct Build {
         if (!link.revision) values = std::move(fresh);
     }
 
+    static bool instance(Func* f) {
+        return f->tmpl_inst || f->inst_of || (f->cls && f->cls->sd && f->cls->sd->tmpl);
+    }
+
     void scan(Program& prog, IR::LowerOptions& opts) {
         auto selected = [&](usize at) {
             if (watched.empty()) return true;
@@ -154,8 +218,10 @@ struct Build {
         // change. For purely folded integers the users own the emitted bits.
         // Keep the declaration itself (including its type) in the guard.
         UnorderedMap<usize, usize> initializers;
+        UnorderedMap<Var*, usize> globals;
         for (usize k = 0; k < prog.globals.size(); ++k) {
             Var* v = prog.globals[k];
+            globals[v] = k;
             auto it = source.constants.find(v);
             if (it == source.constants.end()) continue;
             auto& [begin, end, reads] = it->second;
@@ -165,9 +231,28 @@ struct Build {
             for (const auto& read : reads)
                 source.observations.push_back({read.user, nullptr, EditBodies::Constant, v->const_value, {i64(k)}});
         }
+        for (Func* f : prog.funcs)
+            for (usize p : f->defaults) {
+                if (p <= source.first || p - source.first + 1 >= source.tokens.size()) continue;
+                usize k = p - source.first;
+                const Token& t = source.tokens[k];
+                Tok next = source.tokens[k + 1].kind;
+                if (t.kind == Tok::IntLit && !t.suffix && u64(t.ival) <= INT32_MAX && selected(k)
+                    && (next == Tok::RParen || next == Tok::Comma)) initializers[k] = k + 1;
+            }
+        for (auto [pos, user] : source.defaults)
+            if (initializers.contains(pos))
+                source.observations.push_back({user, nullptr, EditBodies::Default, source.tokens[pos].ival});
+        UnorderedSet<u32> imported;
+        for (usize k : source.imports)
+            if (selected(k)) imported.insert(source.tokens[k + 3].sym);
         auto tokens = [&](usize start, usize end, Hasher& h) {
             for (usize k = start; k < end; ++k) {
                 const Token& t = source.tokens[k];
+                if (t.kind == Tok::KwUsing && source.imports.contains(k) && selected(k) && k + 5 <= end) {
+                    k += 4;
+                    continue;
+                }
                 if (k && source.tokens[k - 1].kind == Tok::Assign) {
                     if (auto it = initializers.find(k); it != initializers.end()) {
                         if (it->second > end) EditInput::restart("overlapping initializer");
@@ -188,26 +273,69 @@ struct Build {
         UnorderedSet<Func*> consumers;
         if (!watched.empty())
             for (const auto& use : source.observations)
-                if (use.callee || use.mode == EditBodies::Constant) consumers.insert(use.user);
+                if (use.callee || use.mode == EditBodies::Constant || use.mode == EditBodies::Default) consumers.insert(use.user);
+        for (usize k = source.prefix.size(); k < prog.funcs.size(); ++k) prog.funcs[k]->id = i32(k);
+        // Layouts belong to the host. Two records can have identical size
+        // and alignment but disagree on a field, a base or a virtual slot.
+        if (link.revision && layouts.size() != source.layouts.size())
+            EditInput::restart("set of class layouts changed; rebuild the live host");
+        for (usize k = 0; k < source.layouts.size(); ++k) {
+            Type* t = source.layouts[k];
+            const StructDef& s = *t->sd;
+            Hasher h;
+            h.field(str(t)).add_u64(t->size).add_u64(t->align).add_u64(s.dsize).add_u64(s.nvsize);
+            h.add_u64(s.fields.size());
+            for (const Field& m : s.fields) {
+                h.field(interner().name(m.name)).field(str(m.ty)).add_u64(m.offset).add_u64(m.ty->size);
+                h.add_u64(m.bit_width | m.bit_offset << 8 | m.bit_group << 16 | m.zero_size << 24);
+            }
+            h.add_u64(s.bases.size());
+            for (const BaseSpec& b : s.bases) h.field(str(b.ty)).add_u64(b.offset).add_u64(b.is_virtual);
+            h.add_u64(s.vbases.size());
+            for (const VBase& b : s.vbases) h.field(str(b.ty)).add_u64(b.offset).add_u64(b.ptr_offset);
+            h.add_u64(s.vtable.size());
+            for (Func* f : s.vtable) h.add_u64(f ? u64(f->id) + 1 : 0);
+            if (!link.revision) layouts.push_back(h.finish());
+            else if (layouts[k] != h.finish())
+                EditInput::restart((str(t) + ": class layout changed; rebuild the live host").c_str());
+        }
         usize cursor = 0;
-        sort(source.bodies, [](const auto& a, const auto& b) { return a.begin < b.begin; });
+        sort(source.bodies, [](const auto& a, const auto& b) {
+            return a.begin != b.begin ? a.begin < b.begin : a.fn->id < b.fn->id;
+        });
         for (usize k = 0, next; k < source.bodies.size(); k = next) {
             auto [f, begin, end] = source.bodies[k];
             next = k + 1;
             while (next < source.bodies.size() && source.bodies[next].begin < end) ++next;
-            if (!consumers.contains(f) && !selected(begin)) continue;
-            if (!f->body || f->link || f->runtime || f->implicit || f->tmpl_inst || f->inst_of
-                || (f->constexpr_kind >= 2 && !source.pure.contains(f))
-                || f->written_auto || f->is_ctor || f->method == S_dtor || f->always_inline
-                || (f->cls && f->cls->sd && (f->cls->sd->tmpl || f->cls->sd->is_closure || f->cls->sd->local_class))
-                || f == prog.main || interner().name(f->name) == "main" || source.tokens[begin].kind != Tok::LBrace
+            // A header may supply an overload to a caller outside the
+            // selection. Its name only nominates a possible consumer. The
+            // checked body determines whether the binding actually changed.
+            if (!consumers.contains(f) && !selected(begin)) {
+                if (imported.empty()) continue;
+                usize i = begin;
+                while (i < end && !(source.tokens[i].kind == Tok::Ident && imported.contains(source.tokens[i].sym))) ++i;
+                if (i == end) continue;
+            }
+            if (f == prog.main || interner().name(f->name) == "main" || source.tokens[begin].kind != Tok::LBrace
                 || source.tokens[end - 1].kind != Tok::RBrace) continue;
+            // One token span can define several template specializations.
+            // Give each its own gate, but admit the span only if *all* its
+            // instances are ordinary runtime functions with fixed signatures.
+            bool group = instance(f);
             bool local = false;
-            for (usize j = k + 1; j < next; ++j) {
+            for (usize j = k; j < next; ++j) {
                 auto [g, a, b] = source.bodies[j];
-                if (a <= begin || b >= end || !g->cls || !g->cls->sd || !g->cls->sd->is_closure
-                    || !g->body || g->tmpl_inst || g->inst_of || g->link || g->always_inline || g->constexpr_kind >= 2)
-                    local = true;
+                if (!g->body || g->link || g->runtime || g->implicit || g->always_inline
+                    || (g->constexpr_kind >= 2 && (group || !source.pure.contains(g)))) local = true;
+                if (j != k && !group) {
+                    if (a <= begin || b >= end || !g->cls || !g->cls->sd || !g->cls->sd->is_closure
+                        || instance(g) || g->constexpr_kind >= 2) local = true;
+                    continue;
+                }
+                if (a != begin || b != end || instance(g) != group || g->written_auto || g->is_ctor || g->method == S_dtor
+                    || (g->cls && g->cls->sd && (g->cls->sd->is_closure || g->cls->sd->local_class))
+                    || usize(g->id) >= prog.funcs.size() || prog.funcs[g->id] != g
+                    || (j != k && source.bodies[j - 1].fn == g)) local = true;
             }
             for (usize j = begin; j < end; ++j) {
                 const Token& t = source.tokens[j];
@@ -228,6 +356,11 @@ struct Build {
             // it may have folded a local constant from the enclosing scope.
             for (usize j = k + 1; j < next; ++j) {
                 auto [g, a, b] = source.bodies[j];
+                if (group) {
+                    definitions.push_back(g);
+                    bodies.push_back(body.finish());
+                    continue;
+                }
                 tokens(a, b, outside);
                 outside.add_u64(g->cls->size).add_u64(g->cls->align);
                 for (const Field& field : g->cls->sd->fields)
@@ -239,10 +372,24 @@ struct Build {
             cursor = end;
         }
         tokens(cursor, source.tokens.size(), outside);
+        UnorderedMap<Func*, usize> slots;
+        for (usize k = 0; k < definitions.size(); ++k) slots[definitions[k]] = k;
         for (usize k = source.prefix.size(); k < prog.funcs.size(); ++k) {
             Func* f = prog.funcs[k];
-            f->id = i32(k);
             outside.field(signature(f)).field(str(f->ty->base)).add_u64(f->const_method | (f->ref_qual << 1));
+            if (!f->body || f->runtime) continue;
+            f->number_locals();
+            BoundBody bound{prog, globals};
+            for (Var* v : f->locals)
+                bound.h.add_u64(v->ty->word()).add_u64(v->ty->size).add_u64(v->ty->align).add_u64(v->in_return_slot);
+            bound.stmt(f->body);
+            if (auto it = slots.find(f); it != slots.end()) {
+                Hash128& body = bodies[it->second];
+                body = bound.h.add_u64(body.lo).add_u64(body.hi).finish();
+            } else {
+                Hash128 frozen = bound.h.finish();
+                outside.add_u64(frozen.lo).add_u64(frozen.hi);
+            }
         }
         for (Func* f : definitions) outside.add_u64(u64(f->id));
         // A C++ function pointer is an ordinal in FTLC, not a native address.
@@ -402,7 +549,9 @@ struct Build {
             auto [f, begin, end] = body;
             if (!slots.contains(f)) continue;
             spans[f] = body;
-            if (f->constexpr_kind == 1 && !source.float_literals.empty()) {
+            // T(2.5f) can be a float in one instance and an already folded
+            // integer in another. The surviving float is not the only user.
+            if (f->constexpr_kind == 1 && !instance(f) && !source.float_literals.empty()) {
                 Vec<Pair<Expr*, Var*>> numbers;
                 RuntimeReads reads{&source, nullptr, &numbers};
                 reads.visit(f->body);
@@ -757,6 +906,8 @@ struct Build {
         for (usize k = 0; k < getters.size(); ++k) index[global_start + k] = entry(getters[k]);
         usize end = index.size();
         index.push_back(0);
+        index.push_back(layouts.size());
+        for (auto h : layouts) index.push_back(h.lo), index.push_back(h.hi);
         for (const auto& [q, v] : values) {
             index.insert(index.end(), q.begin(), q.end());
             index.push_back(v.bits);

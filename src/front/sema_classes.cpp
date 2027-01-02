@@ -3722,6 +3722,8 @@ Type* Parser::class_body(Type* st, u32 name) {
     st->size = layout_round(off, align);
     st->align = align;
     sd->complete = true;
+    if (auto* edit = parse_setup.edit_bodies; edit && body_begin >= edit->first && cxx() && !in_runtime())
+        edit->layouts.push_back(st);
     ++overload_revision_;
     if (cxx() && (!sd->dtor || sd->dtor->defaulted)) {
         for (const Field& f : sd->fields) {

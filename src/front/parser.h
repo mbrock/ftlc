@@ -21,10 +21,13 @@ struct EditBodies {
     bool reuse_exceptions = false;
     Vec<Token> tokens;
     Vec<Body> bodies;
+    Vec<Type*> layouts;
+    Vec<Pair<usize, Func*>> defaults;
+    UnorderedSet<usize> imports;
 
     // Only arithmetic, by-value calls have an identity independent of the
     // evaluator's temporary storage. Keep the exact bits, including -0.0.
-    enum Site : u8 { Line, Column, ImageLo, ImageHi, Constant };
+    enum Site : u8 { Line, Column, ImageLo, ImageHi, Constant, Default };
     static constexpr u8 Failed = 0x80; // A negative constant-expression probe is also a dependency.
     struct Observation {
         Func* user;

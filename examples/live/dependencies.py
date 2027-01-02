@@ -30,6 +30,14 @@ struct Data { char bytes[width(3)]; };
 inline int before() { return __COUNTER__; }
 constexpr int numbered(int x) { return x+__COUNTER__; }
 inline int gap() { return __COUNTER__-before(); }
+template<class T> T amplify(T x) { return x*3; }
+template<class T> struct Channel { T read(T x) const { return x+5; } };
+inline int threshold(int x=9) { return x+1; }
+namespace base { inline int gain(double x) { return int(x)+11; } }
+namespace exact { inline int gain(int x) { return x*4; } }
+namespace ambiguous { inline int gain(long x) { return int(x); } }
+using base::gain;
+struct Pair { int first, second; };
 '''
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp).resolve()
@@ -43,12 +51,20 @@ int left() { const int limit=capacity; return limit+2; }
 int nested() { constexpr int v=outer(5); return v; }
 int folded() { constexpr int v=shade(5); return (v*3+4)%10; }
 int test() { return __builtin_constant_p(probe(0)); }
+int whole() { return Channel<int>{}.read(amplify(7)); }
+int implicit_arg() { return threshold(); }
+int integral() { return gain(8); }
 ''' + ''.join(callers[::2]))
     b.write_text('''#include "shared.hh"
 #include "host.hh"
 #include <cstdio>
 int left(); int nested(); int folded(); int test();
 int scale(int);
+int whole(); int implicit_arg(); int integral();
+int fraction() { return int(Channel<float>{}.read(amplify(2.5f))); }
+int explicit_arg() { return threshold(13); }
+int real() { return gain(1.5); }
+template<class T> int mixed(T n) { return int(T(2.5f)*n); }
 int tune(int n) { return int(n*2.5f) + int(n*-0.f); }
 int right() { constexpr int v=residue(1); return v*3; }
 ''' + ''.join(callers[1::2]) + ''.join(f'int f{i}();\n' for i in range(0, count, 2)) + '''
@@ -58,6 +74,8 @@ int main() {
         ftl::live::poll();
         printf("%d %d %d %d %d %d %d", ++turns, left(), right(), nested(), folded(), test(), gap());
         printf(" %d %d", scale(7), tune(11));
+        printf(" %d %d %d %d %d %d %d", whole(), fraction(), implicit_arg(), explicit_arg(), integral(), real(), exact::gain(6));
+        printf(" %d", mixed(7)+mixed(7.f));
 ''' + ''.join(f'        printf(" %d", f{i}());\n' for i in range(count)) + '''
         puts(""); fflush(stdout);
     }
@@ -96,13 +114,15 @@ int main() {
         with sp.Popen([host], stdin=sp.PIPE, stdout=sp.PIPE, stderr=err, text=True) as game:
             revision = 0
 
-            def turn(value=11, left=8, right=6, nested=2, folded=0, probe=0, gap=2, scale=28, tune=27):
+            def turn(value=11, left=8, right=6, nested=2, folded=0, probe=0, gap=2, scale=28, tune=27,
+                     whole=26, fraction=12, implicit=10, integral=19, mixed=31):
                 game.stdin.write('.')
                 game.stdin.flush()
                 assert select.select([game.stdout], [], [], 5)[0], 'host stopped responding'
                 got = list(map(int, game.stdout.readline().split()))
-                expected = [revision+1, left, right, nested, folded, probe, gap, scale, tune, *range(value, value+count)]
-                assert got == expected, (got[:12], expected[:12], log.read_text()[-1000:])
+                expected = [revision+1, left, right, nested, folded, probe, gap, scale, tune,
+                            whole, fraction, implicit, 14, integral, 12, 24, mixed, *range(value, value+count)]
+                assert got == expected, (got[:20], expected[:20], log.read_text()[-1000:])
 
             def update(old, new, lowered=None, status=0, suffix='', retained=False):
                 global revision
@@ -149,15 +169,35 @@ int main() {
             turn(left=11, right=0)
             update('1%x', 'x+1', 1)  # The previously failed probe now succeeds.
             turn(probe=1)
+            # Both existing specializations, including the one in the other file.
+            update('return x*3;', 'return x*6;', 2)
+            turn(whole=47, fraction=20)
+            update('return x+5;', 'return x+8;', 2)
+            turn(whole=29, fraction=15)
+            update('int x=9', 'int x=2', 1)  # The explicit call keeps its argument.
+            turn(implicit=3)
+            # Only the integer call selects the newly visible overload.
+            update('using base::gain;', 'using base::gain; using exact::gain;', 1)
+            turn(integral=32)
+            update('using base::gain;', 'using base::gain; using ambiguous::gain;', status=1)
+            turn(integral=32)
+            update('first, second', 'second, first', status=3)  # Same byte count, different layout.
+            turn(integral=32)
+            update('x+4', 'x+4', 0)
+            turn()
             if project:
+                first, second = a.read_text(), b.read_text()
+                # The int specialization folded the float away before execution.
+                b.write_text(second.replace('T(2.5f)', 'T(4.5f)'))
+                update('x+4', 'x+4', 2)
+                turn(mixed=59)
                 # A partial undo must keep the other file's change, even
                 # after a compile error and a rejected layout change.
-                first, second = a.read_text(), b.read_text()
                 a.write_text(first.replace('1.5f', '2.25f'))
-                b.write_text(second.replace('2.5f', '.75f').replace('-0.f', '-1.5f'))
+                b.write_text(second.replace('n*2.5f', 'n*.75f').replace('-0.f', '-1.5f'))
                 update('capacity = 6', 'capacity = 9', 4, retained=True)
                 turn(left=11, right=0, scale=38, tune=-8)
-                b.write_text(second.replace('2.5f', 'missing'))
+                b.write_text(second.replace('n*2.5f', 'n*missing'))
                 update('x+4', 'x+5', status=1)
                 turn(left=11, right=0, scale=38, tune=-8)
                 b.write_text(second)

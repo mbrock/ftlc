@@ -4896,6 +4896,12 @@ void Parser::using_declaration() {
     if (!e)
         fatal(sym_loc, "'{}{}' has not been declared", ns_prefix(u32(q)),
               interner().name(sym));
+    // Only a namespace-scope import of ordinary functions. A type alias,
+    // using-directive or an inherited constructor stays in the ABI guard.
+    if (auto* edit = parse_setup.edit_bodies; edit && e->kind == EntryKind::Func && !lib && !fn_ && !cur_class_
+        && depth() == 0 && !more && end == 2 && pos_ >= 5 && pos_ - 5 >= edit->first && pos_ - edit->first <= edit->tokens.size()
+        && toks_[pos_ - 5].kind == Tok::KwUsing && toks_[pos_ - 4].kind == Tok::Ident && toks_[pos_ - 3].kind == Tok::ColonColon)
+        edit->imports.insert(pos_ - 5 - edit->first);
     merge(sym, e, sym_loc);
 }
 

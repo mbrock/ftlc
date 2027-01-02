@@ -188,6 +188,33 @@ with an extra comment forcing a reparse. Both paths lowered the same two
 functions. Undo lowered none. This measures a warm compiler and linker,
 not the time to render the next frame.
 
+## Change what a call means
+
+The same [two-file test](dependencies.py) starts with `using base::gain;`
+in the header. Both `gain(8)` and `gain(1.5)` select the `double` overload.
+Add `using exact::gain;` to bring an existing `int` overload into scope.
+Neither caller changed text. Only the integer call changes target, so
+FTLC replaces one caller. Importing a `long` overload instead makes the
+integer call ambiguous. The diagnostic leaves the last good code running.
+
+These edits take the full frontend path. FTLC repeats lookup, then
+compares the checked bodies, including the selected definitions, implicit
+conversions and folded results. A namespace-scope `using A::name;` that
+imports functions can change. Type aliases and `using namespace` stay
+fixed. For a single `int` literal used as a default argument, the parser
+records the calls that omitted that argument. Explicit arguments have no
+such dependency.
+
+One template body can supply several existing runtime specializations.
+Each has its own entry. Even a literal edit goes back to the parser:
+`T(2.5f)` may still be a float in one specialization while another has
+already converted it to the integer `2`. Changing it to `T(4.5f)` needs
+both. A different set of specializations can require a restart.
+
+The compiler also compares completed class layouts, including fields,
+bit positions, bases and virtual slots. Swapping two `int` fields keeps
+the size and alignment but still invalidates the host.
+
 ## Use a different host
 
 Include [host.hh](host.hh) once, in the translation unit that runs the
@@ -219,12 +246,12 @@ that edit or restart both processes. A syntax error needs only a new save.
 ## Scope and cost
 
 This is an opt-in development mode for C++ at `-O0` without debug info.
-Keep the input list, other files, declarations, data layout, dispatch
+Keep the input list, other files, signatures, data layout, dispatch
 identities and exception behavior fixed. Methods defined inside their
 class can change too. A function containing lambdas can change around
 them. Their code may depend on a constant from the enclosing function,
 so FTLC replaces it too, keeping the lambda body and capture layout fixed.
-Avoid templates, deduced returns, constructors, local statics and coroutines.
+Avoid deduced returns, constructors, local statics and coroutines.
 New instantiations or a new global reference can require a fresh host.
 The checks are conservative, not a complete proof of C++ compatibility.
 Use a full build to ship.
