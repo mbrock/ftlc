@@ -68,9 +68,8 @@ struct EditSession {
             if (cmd == "quit\n") break;
             if (cmd != "check\n" && cmd != "build\n") fatal("--edit expects check, build or quit");
             if (cmd == "build\n" && opt.syntax_only) fatal("--edit -fsyntax-only accepts check or quit");
-#if defined(__linux__)
-            pid_t pid = fork();
-            if (pid < 0) fatal("--edit: cannot fork: {}", std::strerror(errno));
+#if defined(__linux__) || defined(__APPLE__)
+            pid_t pid = Run::fork_child();
             if (!pid) {
                 set_jobs(jobs);
                 opt.syntax_only = cmd == "check\n";

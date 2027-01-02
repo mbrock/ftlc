@@ -413,10 +413,12 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-P\twith -E: no line markers\n"
      "-dM\twith -E: print the macros defined at the end\n"
      "-fsyntax-only\tcheck the program, write nothing\n"
-#if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX) && defined(__linux__)
+#if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
      "--native-object\twrite a host-linkable ELF object for the program\n"
+#endif
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(FTL_OS_MACOS) || defined(FTL_OS_LINUX))
      "--edit\tkeep the parsed prefix for edits to the last C++ input\n"
-     "\twith --native-object or -fsyntax-only; read check, build or quit on stdin\n"
+     "\tread check, build or quit on stdin (Linux builds require --native-object)\n"
 #endif
      "-MD, -MMD\talso write make dependencies (.d), as gcc does\n"
      "-MF -MT -MQ -MP\tthe dependency file's name, targets, phony rules\n"
@@ -1143,9 +1145,9 @@ Options parse_args(int argc, char** argv) {
         } else if (a == "--emit-ir") o.emit_ir = true;
 #if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
         else if (a == "--native-object") o.native_object = o.link.pie = true;
-#if defined(__linux__)
-        else if (a == "--edit") o.edit = true;
 #endif
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(FTL_OS_MACOS) || defined(FTL_OS_LINUX))
+        else if (a == "--edit") o.edit = true;
 #endif
         else if (a.starts_with("-I") && (a.size() > 2 || i + 1 < argc))
             o.include_dirs.push_back(a.size() > 2 ? a.substr(2) : String(argv[++i]));
@@ -3938,11 +3940,13 @@ int main_on_large_stack(int argc, char** argv) {
     if (wp.source_dep_target && opt.deps && opt.input)
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
     if (opt.edit) {
-        if (!(opt.native_object || opt.syntax_only) || opt.inputs.empty() || opt.compile_only || opt.assembly
+        if (target_os_linux && !opt.native_object && !opt.syntax_only)
+            option_error("--edit on Linux requires --native-object or -fsyntax-only");
+        if (opt.inputs.empty() || opt.compile_only || opt.assembly
             || opt.preprocess || opt.deps || opt.emit_ir || !opt.libs.empty() || opt.fix != FixMode::Off
             || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty() || !opt.facts.empty() || !opt.plugin_out.empty()
             || any_of(opt.inputs, [](const char* p) { return is_object_path(p) || StringView(p) == "-"; }))
-            option_error("--edit requires --native-object or -fsyntax-only and source inputs");
+            option_error("--edit requires source inputs and a build or syntax check");
         EditSession session;
         editing = &session;
         session.file = opt.inputs.back();

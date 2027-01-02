@@ -161,6 +161,28 @@ Vec<Pair<const char*, String>> dwarf_sections(
     const LinkImage& img, u64 text, const IR::Module& m, const Vec<u64>& glob_addr
 );
 
+// The last C++ input can be lexed after the C inputs in an edit session.
+// Pool by content so neither the output nor its relocations depend on IDs.
+inline Vec<u64> pool_literals(const IR::Module& m, const Vec<u8>& live, Vec<u8>& data, u64 base) {
+    Vec<u64> addr(m.strings.size());
+    Vec<u32> literals;
+    for (u32 i = 0; i < m.strings.size(); ++i)
+        if (live[i]) literals.push_back(i);
+    sort(literals, [&](u32 i, u32 j) { return m.strings[i] < m.strings[j]; });
+    u32 previous = ~0u;
+    for (u32 i : literals) {
+        if (previous != ~0u && m.strings[i] == m.strings[previous]) {
+            addr[i] = addr[previous];
+            continue;
+        }
+        addr[i] = base + data.size();
+        previous = i;
+        data.insert(data.end(), m.strings[i].begin(), m.strings[i].end());
+        data.push_back(0);
+    }
+    return addr;
+}
+
 inline i32 add_tcb_global(IR::Module& m) {
     if (target_os_unix && !glibc_bridge && none_of(m.funcs, [](const auto* f) { return f->name == "__ftl_clone"; }))
         for (auto& g : m.globals) g.tls = false;

@@ -180,7 +180,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     for (usize i = 0; i < m.globals.size(); ++i)
         if (m.globals[i].readonly && !m.globals[i].zero && !m.globals[i].tls) constant(i);
     for (i32 g : m.const_pool) constant(usize(g));
-    Vec<u64> str_addr(m.strings.size(), 0), glob_addr(m.globals.size(), 0);
+    Vec<u64> glob_addr(m.globals.size(), 0);
     auto put_globals = [&](Bytes& to, u8 where) {
         for (usize i = 0; i < m.globals.size(); ++i) {
             const auto& g = m.globals[i];
@@ -191,13 +191,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     };
     u64 stubs = (text_addr + img.code_size + 15) & ~u64{15};
     Bytes ro{stubs + imports.size() * stub_size};
-    UnorderedMap<StringView, u64> pooled;
-    for (usize i = 0; i < m.strings.size(); ++i) {
-        if (!str_live[i]) continue;
-        auto [it, fresh] = pooled.emplace(StringView(m.strings[i]), ro.end());
-        str_addr[i] = it->second;
-        if (fresh) ro.put(m.strings[i].c_str(), m.strings[i].size() + 1);
-    }
+    Vec<u64> str_addr = pool_literals(m, str_live, ro.data, ro.addr);
     put_globals(ro, Text);
     Bytes con{round_page(ro.end())};
     u64 got = con.addr;

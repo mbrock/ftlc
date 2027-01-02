@@ -30,7 +30,15 @@ int main() {
 }
 '''
 main.write_text(prefix + body)
-args = [os.environ['FTLC'], '-std=c++23', '-O0', '--native-object', other, first, main]
+mac = sys.platform == 'darwin' or '--cross-mac' in sys.argv
+args = [os.environ['FTLC'], '-std=c++23', '-O0', other, first, main]
+if mac:
+    # Mach-O's signature uses the basename of the executable.
+    warm = exe
+    cold = out / 'clean' / exe.name
+    cold.parent.mkdir(exist_ok=True)
+else:
+    args.insert(1, '--native-object')
 with sp.Popen([*args, '--edit', '-o', warm], stdin=sp.PIPE, stdout=sp.PIPE, text=True) as session:
     def expect(line):
         actual = session.stdout.readline().strip()
@@ -49,9 +57,11 @@ with sp.Popen([*args, '--edit', '-o', warm], stdin=sp.PIPE, stdout=sp.PIPE, text
         request(prefix + edit, 0, 'build')
         sp.run([*args, '-o', cold], check=True)
         if warm.read_bytes() != cold.read_bytes():
-            raise SystemExit('warm edit differs from clean object')
-        sp.run(['cc', warm, '-lm', '-o', exe], check=True)
-        sp.run([exe], check=True)
+            raise SystemExit('warm edit differs from clean build')
+        if not mac:
+            sp.run(['cc', warm, '-lm', '-o', exe], check=True)
+        if '--cross-mac' not in sys.argv:
+            sp.run([exe], check=True)
         request(prefix + edit.replace('times(2)', 'missing()'), 1)
     request(prefix + body, 0)
     request('#include "different.h"\n' + body, 3)

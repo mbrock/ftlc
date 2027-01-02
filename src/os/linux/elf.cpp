@@ -587,30 +587,12 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
     };
 
     Vec<u16> glob_sec(m.globals.size(), SecNull);
-    Vec<u64> glob_off(m.globals.size(), 0), str_off(m.strings.size(), 0);
+    Vec<u64> glob_off(m.globals.size(), 0);
     Vec<u8> ro, relro, data, tls;
     u64 tls_align = 1;
     u64 ro_align = 16, relro_align = 16, data_align = 16, bss_align = 16, bss_size = 0;
 
-    // String IDs reflect lexing order, which can differ when the last
-    // C++ input is read after the C inputs in an edit session. Pool in
-    // content order so this doesn't affect the object or its relocations.
-    Vec<u32> literals;
-    for (u32 i = 0; i < m.strings.size(); ++i)
-        if (str_live[i]) literals.push_back(i);
-    sort(literals, [&](u32 i, u32 j) { return m.strings[i] < m.strings[j]; });
-    u32 previous = ~0u;
-    for (u32 i : literals) {
-        if (previous != ~0u && m.strings[i] == m.strings[previous]) {
-            str_off[i] = str_off[previous];
-            continue;
-        }
-        str_off[i] = ro.size();
-        previous = i;
-        ro.insert(ro.end(), m.strings[i].begin(), m.strings[i].end());
-        ro.push_back(0);
-    }
-
+    Vec<u64> str_off = pool_literals(m, str_live, ro, 0);
     Vec<u8> is_const_pool(m.globals.size(), 0);
     for (i32 g : m.const_pool) is_const_pool[g] = 1;
     for (usize i = 0; i < m.globals.size(); ++i) {
