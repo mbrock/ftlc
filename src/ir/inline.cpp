@@ -346,9 +346,11 @@ class CallLists {
         const Vec<Function*>& funcs = m.funcs;
         const bool profiled = m.profiled;
         for (usize k = 0; k < funcs.size(); ++k) pos_.emplace(funcs[k], u32(k));
+        // An imported function is reachable, but it cannot be inlined. Keep
+        // it in every_ without forcing a full SCC walk for the whole module.
         for_each_function(m, funcs, [&](Function&, usize k) {
             for (Function* g : every_[k])
-                if (inlining_callee(g) || (profiled && shared_callee(g))) lists_[k].push_back(g);
+                if (!g->blocks.empty() && (inlining_callee(g) || (profiled && shared_callee(g)))) lists_[k].push_back(g);
         });
     }
     Vec<Function*>& every_listed(usize k) { return every_[k]; }

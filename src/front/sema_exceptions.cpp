@@ -645,6 +645,9 @@ void Parser::finish_exceptions() {
         );
         exc_free_->body = fb;
     }
+    // Destructors above can require instantiation even in a syntax check.
+    // Propagating throw edges below only determines which checks to emit.
+    if (parse_setup.syntax_only) return;
     Vec<u8> catchable(exc_types_.size() + 1, 1);
     Vec<Expr*> rewritten;
     ThrowFilter tf;

@@ -14,13 +14,14 @@ def commands(focus):
     last = None
     while True:
         try:
-            text = focus.read_bytes()
+            stat = focus.stat()
+            saved = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
         except FileNotFoundError:  # An editor may replace the file on save.
-            text = last
-        if text != last:
-            last = text
+            saved = last
+        if saved != last:
+            last = saved
             yield 'check'
-        if select.select([sys.stdin], [], [], .05)[0]:
+        if select.select([sys.stdin], [], [], .01)[0]:
             line = sys.stdin.readline()
             if not line:
                 return

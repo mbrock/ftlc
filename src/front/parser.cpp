@@ -20,6 +20,10 @@ Program Parser::run() {
             if (EditInput* e = lx_.edit; e && tu_count_ == e->unit && peek().line == e->line && peek().kind == Tok::Semi) {
                 if (pos_ + e->room >= prog_end_ || toks_[pos_ + e->room - 1].line != e->line)
                     EditInput::restart("unexpected token boundaries");
+                // Number the prefix before fork. Lowering still checks the final
+                // order, but no longer copies every page holding an unchanged local.
+                if (!parse_setup.syntax_only)
+                    for (Func* f : prog_.funcs) f->number_locals();
                 LexResult body;
                 body.strings.swap(lx_.strings);
                 lex_edit(*e, body);

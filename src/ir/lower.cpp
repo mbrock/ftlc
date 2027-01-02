@@ -1161,9 +1161,8 @@ class Lowerer {
         tbaa_ = opts_.strict_aliasing && !src->c_runtime;
         vec_tbaa_ = opts_.strict_aliasing && src->c_runtime;
         entry_ = cur_ = new_block();
-        i32 id = 0;
-        for (Var* v : src->locals) v->id = id++;
-        slots_.resize(id, nullptr);
+        src->number_locals();
+        slots_.resize(src->locals.size(), nullptr);
         for (Var* v : src->locals)
             if (!v->alias && !v->in_return_slot && !v->at_ptr) {
                 slots_[v->id] = new_alloca(v->ty->size, max<u32>(v->ty->align, v->align));

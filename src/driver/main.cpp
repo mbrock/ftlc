@@ -3425,12 +3425,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.syntax_only;
+    parse_setup.syntax_only = opt.syntax_only && lx.plugins_used.empty();
     parse_setup.native_object = opt.native_object;
     if (editing) {
         if (!lx.edit->macros || !lx.plugins_used.empty()) EditInput::restart("unsupported inputs");
         lx.edit->map = user_map;
         lx.edit->next = [&] {
             String body = editing->request(opt);
+            parse_setup.syntax_only = opt.syntax_only;
             t0 = t1 = stamp();
             l0 = l1 = loops();
             return body;

@@ -744,6 +744,14 @@ struct Func {
         if (!v.empty() || has_packs) has_packs = !v.empty(), rare.own().pack_syms = std::move(v);
     }
 
+    void number_locals() const {
+        i32 index = 0;
+        for (Var* v : locals) {
+            if (v->id != index) v->id = index;
+            ++index;
+        }
+    }
+
     bool defaults_from(usize first) const {
         for (usize i = first; i + hidden < ty->params.size(); ++i)
             if (i >= defaults.size() || !defaults[i]) return false;
