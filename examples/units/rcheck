@@ -1,10 +1,27 @@
 set -eu
-source ../aenv
-for cmd in '../ftlc/build/algebra -I../overlay -DREAL' '../native061/build/stage1 -I../overlay -DEMBED'; do
+ex=../native061/examples/units
+source "$ex/aenv"
+native=../native061/build/stage1
+for cmd in "../ftlc/build/algebra -I$ex/overlay -DREAL" "$native -I$ex/overlay -DEMBED"; do
   for expr in 'meters_t bad = 1.0f*u::s' 'auto bad = (1.0f*u::m).numerical_value_in(u::s)' 'auto bad = river_width(1.0f*u::m)' 'scale_factor_t bad = 1.0f*u::m' 'meters_t bad{5.0f}'; do
     printf '#include <moppe/terrain/river.hh>\nusing namespace moppe; using namespace moppe::terrain; %s;\n' "$expr" > ../rnegative.cc
     if $cmd "${flags[@]}" -fsyntax-only ../rnegative.cc > ../rdiag 2>&1; then echo "accepted $expr"; exit 1; fi
     grep -m1 'rnegative.cc:2:.*error:' ../rdiag
   done
-  $cmd "${flags[@]}" -fsyntax-only ../rtypes.cc
+  $cmd "${flags[@]}" -fsyntax-only "$ex/rtypes.cc"
+done
+for cmd in '../ftlc/build/algebra' "$native -I$ex/vector"; do
+  $cmd "${flags[@]}" "$ex/motion.cc" -o ../motion
+  ../motion
+  for expr in 'position_t{} + position_t{}' 'position_t{} - plan_position_t{}' 'direction_t{} + displacement_t{}' 'velocity_t{} + displacement_t{}' 'position_t{} + velocity_t{}'; do
+    printf '#include <moppe/gfx/math.hh>\nusing namespace moppe; auto bad = %s;\n' "$expr" > ../rnegative.cc
+    if $cmd "${flags[@]}" -fsyntax-only ../rnegative.cc > ../rdiag 2>&1; then echo "accepted $expr"; exit 1; fi
+    grep -m1 'rnegative.cc:2:.*error:' ../rdiag
+  done
+done
+"$native" -std=c++23 -fsyntax-only "$ex/dimensions.cc"
+for args in '127,1,1' '128,1,-1' '0x7f000000000000LL,0x01000000000000LL,1' '0,0,2' '1LL<<56,0,1'; do
+  echo "constexpr auto bad = __builtin_ftl_dimension($args);" > ../rnegative.cc
+  if "$native" -std=c++23 -fsyntax-only ../rnegative.cc > ../rdiag 2>&1; then exit 1; fi
+  grep -m1 -E 'error: (dimension exponent|invalid dimension)' ../rdiag
 done

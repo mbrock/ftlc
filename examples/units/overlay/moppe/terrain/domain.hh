@@ -10,6 +10,9 @@ QUANTITY_SPEC(scale_factor,mp_units::dimensionless,mp_units::non_negative,mp_uni
 #ifdef EMBED
 #include <ftl/units.h>
 #else
+#ifdef PORTABLE_DIMENSIONS
+#include <portable.hh>
+#endif
 #include <units.hpp>
 #endif
 namespace mp_units = ftl::units;
