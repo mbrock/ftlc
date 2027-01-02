@@ -21,7 +21,9 @@ bash "$EXAMPLE/check.sh"
 
 ## Use the native units replacement
 
-Run `dev.py` in a **clean** Moppe checkout (tested at `4a2eaa707e970176db0edac38015bb57ed06e87a`) with the usual Linux dependencies, CMake and Ninja. This is a separate path from `build.sh` below. Do not patch Moppe or install a modified mp-units. `HEADERS` is a directory containing links to just the SDL3, Vulkan and Linux header directories, as shown below. Leave `UNITS` unset. The driver expands the Ninja graph and applies the six unrelated FTLC language workarounds to private copies under `build/ftlc-linux`. It builds the offline game without the optional login service.
+Run `dev.py` in an **unpatched** Moppe checkout (tested at `6398d75c8a59b53c46d37da9b6c144cc38a4f66d`) with the usual Linux dependencies, CMake, Ninja and Python 3.9 or newer. Leave `UNITS` unset. The driver expands the Ninja graph and applies six unrelated FTLC language workarounds to private copies under `build/ftlc-linux`. It builds the offline game without the optional login service.
+
+The driver finds SDL3, Vulkan and Linux headers through `cc` and links just those directories into the build tree. If they are not on the compiler's include path, set `HEADERS` to a directory containing the links as shown under the older `build.sh` workflow below. Do not put all of `/usr/include` on FTLC's search path.
 
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
@@ -71,7 +73,9 @@ printf 'check\ncheck\nbuild\nbuild\nquit\n' | \
   python3 "$EXAMPLE/dev.py" build --edit moppe/game/game_step.cc -j8 --time=json
 ```
 
-FTLC's `--edit` on Linux and macOS reads the last C++ input again on each request. It holds the parsed prefix just after that file's includes, including the active macros, and forks a private worker for each replacement. A failed compile leaves the parent intact. The driver moves that file to the end, so compare with a clean compile in the same order. Other inputs, the include prologue, new library requirements, directives the worker cannot resolve, or an edit that outgrows the reserved space can invalidate the checkpoint. The driver falls back to an ordinary compile. Use a new session to change focus or flags. Sessions do not use the on-disk build cache.
+FTLC's `--edit` on Linux and macOS reads the final input, a C++ source, again on each request. It holds the parsed prefix just after that file's includes, including the active macros, and forks a private worker for each replacement. A failed compile leaves the parent intact. For builds the driver puts that file last and passes `--c-first` so the checkpoint includes the C libraries. To compare output byte for byte, keep that order and flag in the clean compile too. Without `--c-first`, FTLC groups C++ before C as usual.
+
+Other inputs, the include prologue, new library requirements, directives the worker cannot resolve, or an edit that outgrows the reserved space can invalidate the checkpoint. The driver falls back to an ordinary compile. Use a new session to change focus or flags. Sessions do not use the on-disk build cache.
 
 The first successful build also gives the parent a private pack of unlinked machine code. Later workers reuse matching functions, including their constant tables, and resolve all addresses again against the current program. They always compare against that first build. `FTLC_CACHE_VERIFY=1` regenerates the hits and checks the bytes and relocations; leave it off when measuring. Both `-O0` and `-O3` use this path. Outside a session, `--cache` can reuse optimized functions on Apple Silicon as well as x86-64 Linux.
 

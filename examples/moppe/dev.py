@@ -3,7 +3,6 @@
 import os
 from pathlib import Path
 import re
-import select
 import shlex
 import shutil
 import subprocess as sp
@@ -24,7 +23,25 @@ elif sys.argv[2:3] == ['--tests']:
     target = 'moppe-tests'
     del sys.argv[2]
 compiler = Path(os.environ.get('FTLC', fork / 'build/ftlc')).resolve()
-headers = Path(os.environ['HEADERS']).resolve()
+if 'HEADERS' in os.environ:
+    headers = Path(os.environ['HEADERS']).resolve()
+else:
+    # Expose the native SDKs but not the host C or C++ standard libraries.
+    # On Nix and multiarch distributions they span several include roots.
+    headers = out / 'include'
+    headers.mkdir(exist_ok=True)
+    search = sp.run(['cc', '-E', '-v', '-x', 'c', '-'], input='', capture_output=True, text=True, check=True)
+    roots = [Path(line.strip()) for line in search.stderr.splitlines() if line.startswith(' /')]
+    for name in ('SDL3', 'vulkan', 'vk_video', 'linux', 'asm', 'asm-generic'):
+        source = next((p / name for p in roots if (p / name).is_dir()), None)
+        if not source:
+            sys.exit(f'Cannot find {name} in the C compiler search path. Set HEADERS to an SDK overlay.')
+        dest = headers / name
+        if dest.is_symlink():
+            if dest.readlink() == source:
+                continue
+            dest.unlink()
+        dest.symlink_to(source)
 focus = None
 if sys.argv[2:3] == ['--edit']:
     focus = Path(sys.argv[3]).resolve().relative_to(root)
@@ -62,11 +79,6 @@ def prepare():
         (out / tree).parent.mkdir(parents=True, exist_ok=True)
         (out / tree).write_text('#include <moppe/gfx/math.hh>\n' + tree.read_text())
         sources[sources.index(tree)] = out / tree
-    if focus:
-        if focus not in sources or focus.suffix not in ('.cc', '.cpp'):
-            sys.exit('--edit needs a C++ source in this target without a compatibility patch')
-        sources.remove(focus)
-        sources.append(focus)
     return sources
 
 
@@ -97,91 +109,15 @@ def link(start, prepared):
           f'link {end-compiled:.3f}s, total {end-start:.3f}s', flush=True)
 
 
-def commands():
-    if not sys.stdin.isatty():
-        for line in sys.stdin:
-            yield line.strip()
-        return
-    print(f'Checking {focus} on save. Type build, check or quit.', flush=True)
-    last = None
-    while True:
-        try:
-            text = focus.read_bytes()
-        except FileNotFoundError:  # An editor may replace the file on save.
-            text = last
-        if text != last:
-            last = text
-            yield 'check'
-        if select.select([sys.stdin], [], [], .05)[0]:
-            line = sys.stdin.readline()
-            if not line:
-                return
-            yield line.strip()
-
+if focus:
+    from session import edit
+    sys.exit(edit(focus, compiler, flags, obj, prepare, link))
 
 start = time.perf_counter()
 sources = prepare()
-if not focus:
-    print(f'Compiling {len(sources)} sources', flush=True)
-    prepared = time.perf_counter()
-    result = sp.run([compiler, '--native-object', *flags, *sources, '-o', obj])
-    if result.returncode:
-        sys.exit(result.returncode)
-    link(start, prepared)
-    sys.exit(0)
-
-# A check only needs the focused file's own headers. Load the full program
-# lazily on the first build, then keep each checkpoint for subsequent edits.
-sessions = {}
-status = 0
-try:
-    for command in commands():
-        if command == 'quit':
-            break
-        start = time.perf_counter()
-        if command == 'build':
-            sources = prepare()  # Refresh generated inputs and the Ninja source list.
-            args = [compiler, '--native-object', *flags, *sources, '-o', obj]
-        elif command == 'check':
-            args = [compiler, '-fsyntax-only', *flags, focus]
-        else:
-            print('Expected check, build or quit.', file=sys.stderr)
-            continue
-        prepared = time.perf_counter()
-        warm = [compiler, '--edit', *args[1:]]
-        p = sessions.get(command)
-        if p and p.args != warm:
-            p.stdin.close()
-            p.wait()
-            p = None
-        if not p:
-            p = sp.Popen(warm, stdin=sp.PIPE, stdout=sp.PIPE, text=True)
-            sessions[command] = p
-            if p.stdout.readline() != 'ready\n':
-                p.stdin.close()
-                status = p.wait() or 1
-                del sessions[command]
-                p = None
-        if p:
-            p.stdin.write(command + '\n')
-            p.stdin.flush()
-            reply = p.stdout.readline().split()
-            if len(reply) != 2 or reply[0] != 'result':
-                sys.exit('FTLC edit session stopped')
-            status = int(reply[1])
-        if status == 3:
-            # The include plan, another source, or a program-wide setting changed.
-            if p:
-                p.stdin.close()
-                p.wait()
-                del sessions[command]
-            status = sp.run(args).returncode
-        if status or command == 'check':
-            print(f'{command} {"failed" if status else "ok"} {time.perf_counter()-start:.3f}s', flush=True)
-        else:
-            link(start, prepared)
-finally:
-    for p in sessions.values():
-        p.stdin.close()
-        p.wait()
-sys.exit(status)
+print(f'Compiling {len(sources)} sources', flush=True)
+prepared = time.perf_counter()
+result = sp.run([compiler, '--native-object', *flags, *sources, '-o', obj])
+if result.returncode:
+    sys.exit(result.returncode)
+link(start, prepared)
