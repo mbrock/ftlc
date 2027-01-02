@@ -392,6 +392,31 @@ index e5fd81fc0..7c9d0070f 100644
 
  /**
   * @brief Compares two types with a given predicate
+@@ -466,7 +466,7 @@
+  */
+ template<typename NumList, typename DenList, SymbolicArg OneType, template<typename, typename> typename Pred,
+          template<typename...> typename To>
+-[[nodiscard]] MP_UNITS_CONSTEVAL_HACK auto get_optimized_expression()
++[[nodiscard]] MP_UNITS_CONSTEVAL_HACK auto reduce_expression_fallback()
+ {
+   using num_list = expr_consolidate<NumList>;
+   using den_list = expr_consolidate<DenList>;
+@@ -476,6 +476,15 @@
+   return identity_fn{}(expr_make_spec_impl<typename simple::num, typename simple::den, OneType, To>());
+ }
+
++template<typename N, typename D, typename One, template<typename, typename> typename Pred, template<typename...> typename To>
++using __ftl_mp_reduce = decltype(reduce_expression_fallback<N, D, One, Pred, To>());
++
++template<typename N, typename D, SymbolicArg One, template<typename, typename> typename Pred, template<typename...> typename To>
++[[nodiscard]] MP_UNITS_CONSTEVAL_HACK auto get_optimized_expression()
++{
++  return __ftl_mp_reduce<N, D, One, Pred, To>{};
++}
++
+ /**
+  * @brief Multiplies two sorted expression template specs
+  *
 diff --git a/src/core/include/mp-units/framework/unit_definitions.h b/src/core/include/mp-units/framework/unit_definitions.h
 index b0275f1b7..111afff9f 100644
 --- a/src/core/include/mp-units/framework/unit_definitions.h

@@ -101,3 +101,27 @@ for opt in -O0 -O3; do
     cc "$tmp/game.o" "$tmp/host.c" -pthread -lm -o "$tmp/game"
     FTLC_TEST_ENV=present "$tmp/game"
 done
+
+if [[ -n ${UNITS:-} ]]; then
+    cat > "$tmp/algebra.cpp" <<'EOF'
+#include <mp-units/systems/isq/space_and_time.h>
+#include <mp-units/systems/si.h>
+#include <type_traits>
+using namespace mp_units;
+using namespace mp_units::si::unit_symbols;
+template<auto A, auto B> constexpr bool same = std::is_same_v<decltype(A), decltype(B)>;
+static_assert(same<(m / s) * s, m>);
+static_assert(same<(m / s) * (s / m), one>);
+static_assert(same<square(m) * m, cubic(m)>);
+static_assert(same<cubic(m) / square(m), m>);
+static_assert(same<m / cubic(m), inverse(square(m))>);
+static_assert(same<(m * s) / (s * kg), m / kg>);
+static_assert(!same<m / km, one>);
+static_assert(same<sqrt(m) * sqrt(m), m>);
+static_assert(same<(isq::height / isq::duration) * isq::duration, isq::height>);
+static_assert(!same<(isq::height * isq::duration) / (isq::length * isq::duration), dimensionless>);
+EOF
+    for verify in 0 1; do
+        FTLC_VERIFY_MEMO=$verify "$FTLC" -std=c++23 -fsyntax-only -I"$UNITS"/src/{core,systems,utility}/include "$tmp/algebra.cpp"
+    done
+fi

@@ -1126,6 +1126,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Type* instantiate_class_new(TemplateDef* td, Vec<TArg>& args, String& key);
     bool grows_instance(TemplateDef* td, const Vec<TArg>& args);
     static bool contains_type(Type* t, Type* sub, int depth);
+    Type* reduce_mp_expression(const TemplateDef* td, const Vec<TArg>& args);
     Type* instantiate_alias(TemplateDef* td, Vec<TArg> args);
     usize names_itself(const TemplateDef* td) const;
     Type* alias_type();

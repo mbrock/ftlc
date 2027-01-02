@@ -42,6 +42,12 @@ bash "$EXAMPLE/build.sh" build
 
 Use upstream mp-units for the Clang reference (`ninja -C build -j8 moppe`). Only the FTLC invocation uses `UNITS`. The patches target these exact revisions. The units patch incorporates the [Filnix experiment](https://github.com/mbrock/filnix/tree/3a0d967f80d30249ca1624b6959aa1eb37d78c45) and adapts constrained point projections and conversions. It is a game-specific compatibility patch, not a general replacement for mp-units: it relaxes projection constraints and leaves out external conversion overloads.
 
+## Native quantity algebra
+
+With `UNITS` set to the patched library, run `bash "$EXAMPLE/check.sh"` again. It checks products, quotients, powers and cancellation against the library using `FTLC_VERIFY_MEMO=1`. Leave that flag off for timing.
+
+The patch exposes the library's sorted numerator and denominator through `mp_units::detail::__ftl_mp_reduce`. FTLC combines positive integer powers, cancels identical factors, and instantiates the library's own dimension, unit or quantity specification. mp-units still orders the factors and decides which conversions and operations are legal. The alias has an ordinary C++ definition for older compilers, fractional powers and unsupported shapes. If you already have a patched checkout, apply the new patch to a fresh copy of the pinned upstream revision.
+
 ## Benchmark a full rebuild
 
 From the prepared Moppe checkout, run `python3 "$EXAMPLE/benchmark.py" build`. The script uses the same `FTLC`, `HEADERS` and `UNITS` as `build.sh`. It disables FTLC's disk cache and verification instrumentation, discards one warmup, then reports three full builds and their column medians. `build` is compiler plus system link wall time, excluding Ninja preparation. Phase times cover only FTLC. Use `-j1` for a scaling control, or `--runs 5` for a longer sample.

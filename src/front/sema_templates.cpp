@@ -5566,6 +5566,76 @@ bool Parser::grows_instance(TemplateDef* td, const Vec<TArg>& args) {
     return false;
 }
 
+// The mp-units adapter hands us two already sorted type_lists. Keep the
+// library's order (including open kinds) and compare actual types, not names
+// or dimensions. Fractional powers still go through the library's ratio math.
+Type* Parser::reduce_mp_expression(const TemplateDef* td, const Vec<TArg>& args) {
+    if (args.size() != 5 || !args[2].ty || !args[3].tt() || !args[4].tt() || !td->ns) return nullptr;
+    u32 ns = nss_[td->ns].parent;
+    if (!ns || nss_[ns].parent || interner().name(nss_[ns].sym) != "mp_units"
+        || interner().name(nss_[td->ns].sym) != "detail") return nullptr;
+    auto named = [&](u32 scope, const char* name) -> TemplateDef* {
+        const Entry* e = lookup_in(scope, interner().intern(name), false);
+        return e && e->kind == EntryKind::Template ? static_cast<TemplateDef*>(e->p) : nullptr;
+    };
+    TemplateDef *to = args[4].tt(), *pred = args[3].tt();
+    if (to == named(ns, "derived_quantity_spec")) {
+        if (pred != named(td->ns, "type_list_of_quantity_spec_less")) return nullptr;
+    } else if ((to != named(ns, "derived_dimension") && to != named(ns, "derived_unit"))
+               || pred != named(td->ns, "type_list_name_less")) return nullptr;
+    TemplateDef *power = named(ns, "power"), *per = named(ns, "per"), *list = named(td->ns, "type_list");
+    if (!power || !per || !list) return nullptr;
+    struct Term { Type* factor; i64 exponent; };
+    Vec<Term> sides[2];
+    for (int i = 0; i < 2; ++i) {
+        Type* t = args[i].ty;
+        if (!t || !t->is_class() || !t->sd || t->sd->tmpl != list || t->sd->bindings.size() != 1) return nullptr;
+        Type* pack = t->sd->bindings[0].second.ty;
+        // Bound the pairwise cancellation below. No need to evaluate the
+        // library's ordering predicate again for short, sorted products.
+        if (!is_arg_pack(pack) || pack->params.size() > 32) return nullptr;
+        for (Type* f : pack->params) {
+            if (!f || !f->is_class() || !f->sd) return nullptr;
+            i64 n = 1;
+            if (f->sd->tmpl == power) {
+                const auto& b = f->sd->bindings;
+                if (b.size() != 3 || !is_arg_pack(b[2].second.ty) || !b[2].second.ty->params.empty()) return nullptr;
+                f = b[0].second.ty;
+                n = b[1].second.value;
+                if (!f || !f->is_class() || !f->sd || f->sd->tmpl == power || n < 2 || n > INT32_MAX) return nullptr;
+            }
+            auto& side = sides[i];
+            if (!side.empty() && same_type_exact(side.back().factor, f)) {
+                if ((side.back().exponent += n) > INT32_MAX) return nullptr;
+            } else side.push_back({f, n});
+        }
+    }
+    for (Term& a : sides[0])
+        for (Term& b : sides[1])
+            if (same_type_exact(a.factor, b.factor)) {
+                i64 cancel = min(a.exponent, b.exponent);
+                a.exponent -= cancel;
+                b.exponent -= cancel;
+                break;
+            }
+    Vec<TArg> num, den;
+    for (int i = 0; i < 2; ++i)
+        for (auto [f, n] : sides[i]) {
+            if (!n) continue;
+            if (n != 1) f = instantiate_class(power, {TArg{f}, TArg{nullptr, n}});
+            if (!f || !f->is_class() || !f->sd) return nullptr;
+            (i ? den : num).push_back(TArg{f});
+        }
+    if (den.empty()) {
+        if (num.empty()) return args[2].ty;
+        if (num.size() == 1 && num[0].ty->sd->tmpl != power) return num[0].ty;
+    } else {
+        if (num.empty()) num.push_back(args[2]);
+        num.push_back(TArg{instantiate_class(per, std::move(den))});
+    }
+    return instantiate_class(to, std::move(num));
+}
+
 Type* Parser::instantiate_alias(TemplateDef* td, Vec<TArg> args) {
     if (stack_low()) stack_overflow(nesting_loc());
     if (sfinae_) {
@@ -5628,6 +5698,12 @@ Type* Parser::instantiate_alias(TemplateDef* td, Vec<TArg> args) {
                     return sfinae_fail_ = true, void_type;
                 }
             }
+    }
+    static const u32 mp_reduce = interner().intern("__ftl_mp_reduce");
+    Type* reduced = memoizable && td->name == mp_reduce ? reduce_mp_expression(td, args) : nullptr;
+    if (reduced && !verify_memos()) {
+        td->alias_inst.emplace(std::move(key), reduced);
+        return reduced;
     }
     if (!td->alias_self) td->alias_self = names_itself(td) ? 1 : 2;
     bool fallback = context_free_key.empty() || td->alias_self == 1 || (td->owner && has_bases(body_class_))
@@ -5722,6 +5798,8 @@ Type* Parser::instantiate_alias(TemplateDef* td, Vec<TArg> args) {
     unhide_entries(hidden_mark);
     pop_scope();
     restore(st);
+    if (reduced && (failed || !same_type_exact(reduced, t)))
+        fatal(toks_[td->pos].loc(), "internal: native reduction {} differs from mp-units {}", Types::display(reduced), Types::display(t));
     bool surely = sure_fail_;
     sure_fail_ = surely || sure_before;
     if (memoizable && !(sfinae_ ? failed : sfinae_fail_) && diag_hard_errors() == errors_before) {
