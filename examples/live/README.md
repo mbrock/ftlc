@@ -189,8 +189,11 @@ that edit or restart both processes. A syntax error needs only a new save.
 
 This is an opt-in development mode for C++ at `-O0` without debug info.
 Keep the input list, other files, declarations, data layout, dispatch
-identities and exception behavior fixed. Avoid templates, deduced returns,
-constructors, lambdas, local statics and coroutines in editable bodies.
+identities and exception behavior fixed. Methods defined inside their
+class can change too. A function containing lambdas can change around
+them. Their code may depend on a constant from the enclosing function,
+so FTLC replaces it too, keeping the lambda body and capture layout fixed.
+Avoid templates, deduced returns, constructors, local statics and coroutines.
 New instantiations or a new global reference can require a fresh host.
 The checks are conservative, not a complete proof of C++ compatibility.
 Use a full build to ship.

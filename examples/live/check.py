@@ -74,7 +74,14 @@ int checked(int);
 int probe(int n) { return checked(n); }
 int unused(int n) { return n * 7; }
 int step(int n) { return twice(n) + shared + local; }
-int twin(int n) { return twice(n) + shared + local; }
+struct Scale {
+    int apply(int n) const {
+        constexpr int bias = 0;
+        auto scale = [n] { return twice(n) + bias; };
+        return scale() + shared + local;
+    }
+};
+int twin(int n) { return Scale{}.apply(n); }
 const char* title() { return "old"; }
 '''
     source.write_text(original)
@@ -153,6 +160,13 @@ const char* title() { return "old"; }
             turn('p', '27 27 27 17 old live')
             turn('c', '27 27 27 17 old live')
             turn('v', '2 3 6')
+            # A closure folds its enclosing method's constant. Keep its
+            # capture layout compatible with objects already in the host.
+            update(original.replace('bias = 0', 'bias = 8'), 12)
+            turn('p', '27 27 27 17 old live')
+            turn('c', '27 35 27 17 old live')
+            update(original.replace('[n]', '[&n]'), 13, 3)
+            turn('p', '27 35 27 17 old live')
             game.stdin.write('q')
             game.stdin.flush()
             assert game.wait(timeout=5) == 0

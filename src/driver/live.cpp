@@ -10,6 +10,7 @@ struct Build {
     Backend::LiveLink link;
     Vec<Func*> definitions, changed;
     Vec<Hash128> bodies;
+    Vec<Pair<usize, usize>> closures;
     Hash128 declarations;
     Hasher inputs;
     StringSet headers;
@@ -181,14 +182,19 @@ struct Build {
             next = k + 1;
             while (next < source.bodies.size() && source.bodies[next].begin < end) ++next;
             if (!consumers.contains(f) && !selected(begin)) continue;
-            // A nested body may have a different lifetime from its enclosing
-            // function (closures, local classes, templates, coroutines).
-            if (next != k + 1 || !f->body || f->link || f->runtime || f->implicit || f->tmpl_inst || f->inst_of
+            if (!f->body || f->link || f->runtime || f->implicit || f->tmpl_inst || f->inst_of
                 || (f->constexpr_kind >= 2 && !source.pure.contains(f))
-                || f->written_auto || f->is_ctor || f->method == S_dtor || f->in_class || f->always_inline
+                || f->written_auto || f->is_ctor || f->method == S_dtor || f->always_inline
+                || (f->cls && f->cls->sd && (f->cls->sd->tmpl || f->cls->sd->is_closure || f->cls->sd->local_class))
                 || f == prog.main || interner().name(f->name) == "main" || source.tokens[begin].kind != Tok::LBrace
                 || source.tokens[end - 1].kind != Tok::RBrace) continue;
             bool local = false;
+            for (usize j = k + 1; j < next; ++j) {
+                auto [g, a, b] = source.bodies[j];
+                if (a <= begin || b >= end || !g->cls || !g->cls->sd || !g->cls->sd->is_closure
+                    || !g->body || g->tmpl_inst || g->inst_of || g->link || g->always_inline || g->constexpr_kind >= 2)
+                    local = true;
+            }
             for (usize j = begin; j < end; ++j) {
                 const Token& t = source.tokens[j];
                 if (t.kind == Tok::KwStatic || t.kind == Tok::KwStruct || t.kind == Tok::KwClass
@@ -200,8 +206,22 @@ struct Build {
             outside.add_u64(~u64{0}).field(interner().name(f->name));
             Hasher body;
             tokens(begin, end, body);
+            usize owner = definitions.size();
             bodies.push_back(body.finish());
             definitions.push_back(f);
+            // A closure can survive a swap. Freeze its body and capture
+            // layout, but regenerate its code with its enclosing definition:
+            // it may have folded a local constant from the enclosing scope.
+            for (usize j = k + 1; j < next; ++j) {
+                auto [g, a, b] = source.bodies[j];
+                tokens(a, b, outside);
+                outside.add_u64(g->cls->size).add_u64(g->cls->align);
+                for (const Field& field : g->cls->sd->fields)
+                    outside.field(interner().name(field.name)).field(str(field.ty)).add_u64(field.offset);
+                closures.emplace_back(owner, definitions.size());
+                definitions.push_back(g);
+                bodies.push_back({});
+            }
             cursor = end;
         }
         tokens(cursor, source.tokens.size(), outside);
@@ -257,6 +277,8 @@ struct Build {
     }
 
     void patch(const Vec<u8>& dirty, IR::LowerOptions& opts) {
+        for (auto [owner, child] : closures)
+            if (dirty[owner] && !dirty[child] && index[7 + child * 3]) changed.push_back(definitions[child]);
         for (usize k = 0; k < bodies.size(); ++k) {
             if (!dirty[k]) continue;
             if (!index[7 + k * 3]) {
