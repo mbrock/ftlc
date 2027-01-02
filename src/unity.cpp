@@ -108,6 +108,7 @@
 #endif
 #if defined(FTL_ARCH_X64) || defined(FTL_ARCH_A64)
 #include "backend/regalloc.cpp"
+#include "backend/live.cpp"
 #endif
 #if defined(FTL_ARCH_X64)
 #include "arch/x64/codegen.cpp"

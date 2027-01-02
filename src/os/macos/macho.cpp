@@ -11,7 +11,6 @@ using namespace IR;
 
 namespace {
 
-constexpr u64 image_base = 0x100000000;
 constexpr u64 page = os_info.max_page;
 constexpr usize headers_size = 4096;
 constexpr usize stub_size = 12, sign_page = 4096;
@@ -139,9 +138,12 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 usize text_start(const LinkImage& img) { return (headers_size + img.code_align - 1) & ~usize(img.code_align - 1); }
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+    bool bundle = img.revision >= 0;
+    u64 image_base = bundle ? 0 : 0x100000000;
     usize text_off = text_start(img);
     u64 text_addr = image_base + text_off;
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
+    if (bundle) glob_live[img.revision] = 1;
     Vec<i32> work;
     auto live = [&](bool is_string, i32 k) {
         u8& l = (is_string ? str_live : glob_live)[k];
@@ -195,7 +197,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     put_globals(ro, Text);
     Bytes con{round_page(ro.end())};
     u64 got = con.addr;
-    con.data.resize(imports.size() * 8, 0);
+    con.data.resize((imports.size() + bundle) * 8, 0);
     put_globals(con, Const);
     Bytes data{round_page(con.end())};
     put_globals(data, Data);
@@ -308,8 +310,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     }
 
     Vec<Segment> segs;
-    auto off_of = [](u64 addr) { return addr - image_base; };
-    segs.push_back({.name = "__PAGEZERO", .vm_size = image_base});
+    auto off_of = [image_base](u64 addr) { return addr - image_base; };
+    if (!bundle) segs.push_back({.name = "__PAGEZERO", .vm_size = image_base});
     segs.push_back(
         {.name = "__TEXT",
          .addr = image_base,
@@ -391,6 +393,10 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         }
     for (const Import& i : imports) symbol(i.symbol, 1, 0, u16(i.library << 8), 0);
     Vec<Pair<String, u64>> exported;
+    if (bundle) {
+        exported.push_back({"_ftl_live_text", text_off});
+        exported.push_back({"_ftl_live_revision", glob_addr[img.revision]});
+    }
     for (const auto& [f, name] : m.host_exports)
         exported.push_back({"_" + name, text_off + u64(f->text_pos)});
     sort(exported);
@@ -419,7 +425,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         file += s;
         return u32(file.size() - s.size());
     };
-    String rebase = rebase_opcodes(pointers, segs), bind = bind_opcodes(imports, 2, 0);
+    String rebase = rebase_opcodes(pointers, segs), bind = bind_opcodes(imports, bundle ? 1 : 2, 0);
     u32 rebase_off = blob(rebase), bind_off = blob(bind), exports_off = exports.empty() ? 0 : blob(exports),
         sym_off = blob(symbols), str_off = blob(strings);
     file.append((16 - file.size() % 16) % 16, '\0');
@@ -440,20 +446,20 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     );
     words({2, 24, sym_off, n_local + n_imports, str_off, u32(strings.size())});
     words({0xb, 80, 0, n_local, n_local, 0, n_local, n_imports, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
-    put_string_command(lc, 0xe, {}, "/usr/lib/dyld");
+    if (!bundle) put_string_command(lc, 0xe, {}, "/usr/lib/dyld");
     usize uuid = 32 + lc.size() + 8;
     words({0x1b, 24, 0, 0, 0, 0});
     words({0x32, 24, 1, min_macos, sdk_macos, 0});
-    words({0x80000028, 24, u32(text_off), 0, 0, 0});
+    if (!bundle) words({0x80000028, 24, u32(text_off), 0, 0, 0});
     for (StringView l : libraries)
         put_string_command(
             lc, 0xc, {2, 0x10000, 0x10000},
             l.contains('/') ? String(l) : "/System/Library/Frameworks/" + String(l) + ".framework/" + String(l)
         );
     words({0x1d, 16, u32(sign_off), u32(sign_size)});
-    u32 n_commands = u32(segs.size() + libraries.size()) + 8;
+    u32 n_commands = u32(segs.size() + libraries.size()) + (bundle ? 6 : 8);
     String head;
-    for (u32 v : {0xfeedfacfu, 0x0100000cu, 0u, 2u, n_commands, u32(lc.size()), 0x200085u, 0u})
+    for (u32 v : {0xfeedfacfu, 0x0100000cu, 0u, bundle ? 8u : 2u, n_commands, u32(lc.size()), bundle ? 0x85u : 0x200085u, 0u})
         put_le(head, v);
     head += lc;
     if (head.size() > headers_size) fatal("internal: the Mach-O load commands take %zu bytes", head.size());

@@ -10,7 +10,21 @@ namespace Ftl {
 
 Program parse(LexResult& lx, usize user_start, bool cxx);
 
+// The parser, not a brace scanner, identifies the editable definitions.
+// Keep the expanded tokens before template parsing splits or rewrites them.
+struct EditBodies {
+    struct Body { Func* fn; usize begin, end; };
+    usize first = SIZE_MAX;
+    // A forward declaration can acquire a body in the focused file. Only
+    // definitions that already exist at the checkpoint can be frozen.
+    Vec<Func*> prefix;
+    bool reuse_exceptions = false;
+    Vec<Token> tokens;
+    Vec<Body> bodies;
+};
+
 struct ParseSetup {
+    EditBodies* edit_bodies = nullptr;
     const Vec<u8>* main_lines = nullptr;
     const Vec<u8>* foreign_lines = nullptr;
     const Vec<Pair<u32, u32>>* line_reads = nullptr;

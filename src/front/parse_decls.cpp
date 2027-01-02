@@ -7242,6 +7242,9 @@ Stmt* Parser::function_block(u32 fn_depth) {
     } else {
         b = body_block();
     }
+    if (auto* edit = parse_setup.edit_bodies; edit && fn_ && diag_body_start >= edit->first
+        && pos_ > diag_body_start && pos_ - edit->first <= edit->tokens.size())
+        edit->bodies.push_back({fn_, diag_body_start - edit->first, pos_ - edit->first});
     if (fn_ && !in_runtime()) {
         UnorderedSet<u32> known;
         if (!body_label_uses_.empty()) known.insert(body_labels_.begin(), body_labels_.end());

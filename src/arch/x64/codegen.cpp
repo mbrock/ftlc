@@ -122,6 +122,9 @@ struct Image {
     u64 fold_hash_ = 0;
     Function* fold_into(Function* f, const FuncCode& fc, const Vec<i32>& pooled) {
         fold_words_.resize(fold_from_);
+        // Folding two identical callees would make their callers identical
+        // too, even when only one callee gets replaced next turn.
+        if (mod->live) return nullptr;
         if (link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty())
             return nullptr;
         u64 h = 0;
@@ -9199,6 +9202,7 @@ void Executable::write(const char* path) {
 #endif
     if (img.link.pie && !opts_.native_object) emit_relocate(img);
     img.link.code = img.a.code.data(), img.link.code_size = img.a.code.size();
+    if (opts_.live) opts_.live->link(img.link, m);
     if (opts_.native_object) write_object(path, img.link, m);
     else write_executable(path, img.link, m);
 }

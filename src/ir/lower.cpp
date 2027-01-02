@@ -372,7 +372,8 @@ class Lowerer {
         mod.strings = std::move(*prog.strings);
         mod.string_used.assign(mod.strings.size(), false);
         mod.global_uses_ready = true;
-        for (usize k = 0; k < prog.globals.size(); ++k) prog.globals[k]->id = i32(k);
+        for (usize k = 0; k < prog.globals.size(); ++k)
+            if (prog.globals[k]->id != i32(k)) prog.globals[k]->id = i32(k);
         for (Var* v : prog.global_aliases) {
             Var* t = v->alias;
             while (t->alias) t = t->alias;
@@ -390,6 +391,9 @@ class Lowerer {
         mod.globals.reserve(prog.globals.size());
         for (Var* g : prog.globals) {
             Global& gl = mod.globals.emplace_back();
+            // Revision code gets every address from the running host. Keep
+            // only the indices unless lowering needs a section or jump table.
+            if (opts.patch && prog.section_vars.empty() && !g->const_image) continue;
             gl.name = String(interner().name(g->name));
             if (g->own_name && gl.name == "environ") gl.name += '.';
             if (!g->cdata().empty()) gl.data = std::move(g->data());
@@ -417,12 +421,12 @@ class Lowerer {
         if (!prog.section_vars.empty()) place_sections(sh, bounds);
         LoweredRefs top;
         u64 bodies = 0;
-        for (Func* f : prog.funcs) bodies += f->body ? (16 + 8 * f->locals.size()) * work_ns : 0;
+        for (Func* f : opts.patch ? *opts.patch : prog.funcs) bodies += f->body ? (16 + 8 * f->locals.size()) * work_ns : 0;
         state_program(bodies);
         {
             Lowerer l(sh, top);
-            if (prog.main) l.func_of(prog.main);
-            for (Func* r : prog.roots) l.func_of(r);
+            if (!opts.patch && prog.main) l.func_of(prog.main);
+            for (Func* r : opts.patch ? *opts.patch : prog.roots) l.func_of(r);
         }
         for (usize done = 0; done < sh.created.size();) {
             Vec<Func*> wave(sh.created.begin() + done, sh.created.end());
@@ -458,6 +462,7 @@ class Lowerer {
                     undefined.push_back({sh.node[nd].f, user});
                     continue;
                 }
+                if (opts.patch && !sh.node[nd].refs) continue;
                 mod.funcs.push_back(sh.node[nd].irf);
                 work.push_back(nd);
             }
@@ -485,7 +490,8 @@ class Lowerer {
                     String().swap(mod.strings[k]);
         if (!undefined_vars.empty() && opts.link) report_undefined_vars(undefined_vars);
         UnorderedSet<const Func*> uncallable;
-        if (!undefined.empty()) uncallable = never_taken(sh, mod, seen, undefined);
+        // Only a complete call graph can prove a target is never taken.
+        if (!opts.patch && !undefined.empty()) uncallable = never_taken(sh, mod, seen, undefined);
         for (auto [g, u] : undefined) {
             Function* irf = LowerShared::node_of(g).irf;
             if (uncallable.contains(g) && !elsewhere(irf)) {
@@ -523,7 +529,9 @@ class Lowerer {
                         mod.string_used.push_back(true);
                     }
                 }
-        mod.main = prog.main ? LowerShared::node_of(prog.main).irf : nullptr;
+        if (opts.live_symbols)
+            for (const auto& n : sh.node) opts.live_symbols->emplace(n.f, n.irf);
+        mod.main = !opts.patch && prog.main ? LowerShared::node_of(prog.main).irf : nullptr;
         if (prog.exc_active) mod.exc_flag = prog.exc_active->id;
         mod.fn_ids = prog.fn_ids;
         mod.coroutines = prog.has_coroutines;
@@ -835,7 +843,8 @@ class Lowerer {
         sh_.node.push_back({f, irf, nullptr});
         refs_.nodes.push_back(index);
         slot.store(arena().make<LowerShared::Node>(LowerShared::Node{irf, index}), std::memory_order_release);
-        if (!f->body) return irf;
+        if (!f->body || (opts_.patch && f->id >= 0 && (*opts_.resident)[f->id] && !contains(*opts_.patch, f)))
+            return irf;
         sh_.created.push_back(f);
         if (TaskQueue* h = sh_.helpers.load(std::memory_order_relaxed)) {
             LoweredRefs* out = sh_.new_refs(f);

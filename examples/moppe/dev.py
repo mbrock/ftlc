@@ -43,7 +43,8 @@ else:
             dest.unlink()
         dest.symlink_to(source)
 focus = None
-if sys.argv[2:3] == ['--edit']:
+reload = sys.argv[2:3] == ['--live']
+if reload or sys.argv[2:3] == ['--edit']:
     focus = Path(sys.argv[3]).resolve().relative_to(root)
     del sys.argv[2:4]
 
@@ -99,16 +100,20 @@ if target == 'moppe-tests':
     flags.append(f'-DMOPPE_TEST_SOURCE_DIR="{root}"')
 flags.extend(sys.argv[2:])
 obj = out / (target + '.o')
+libs = ['-lSDL3', '-lvulkan', '-lm', '-pthread']
 
 
 def link(start, prepared):
     compiled = time.perf_counter()
-    sp.run(['cc', obj, '-lSDL3', '-lvulkan', '-lm', '-pthread', '-o', out / (target + '-ftlc')], check=True)
+    sp.run(['cc', obj, *libs, '-o', out / (target + '-ftlc')], check=True)
     end = time.perf_counter()
     print(f'prepare {prepared-start:.3f}s, compile {compiled-prepared:.3f}s, '
           f'link {end-compiled:.3f}s, total {end-start:.3f}s', flush=True)
 
 
+if reload:
+    from session import live
+    sys.exit(live(focus, compiler, flags, out / (target + '-live'), prepare, libs))
 if focus:
     from session import edit
     sys.exit(edit(focus, compiler, flags, obj, prepare, link))

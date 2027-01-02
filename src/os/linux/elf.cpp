@@ -579,6 +579,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 void write_object(const char* path, LinkImage& img, IR::Module& m) {
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
     mark_live(img, m, glob_live, str_live);
+    if (img.revision >= 0) glob_live[img.revision] = 1;
 
     enum : u16 {
         SecNull = 0, SecText = 1, SecRo = 2, SecRelro = 3, SecData = 4, SecBss = 5,
@@ -673,8 +674,13 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
         syms.push_back({add_str(fs[k].second == m.main ? "__ftl_main" : fs[k].second->name), 0x02, 0, SecText, u64(fs[k].first), sz});
     }
     u32 first_global = u32(syms.size());
-    if (!m.main || m.main->text_pos < 0) fatal("write_object: missing entry function");
-    syms.push_back({add_str(m.main->name), 0x12, 0, SecText, 0, fs.front().first});
+    if (i32 g = img.revision; g >= 0) {
+        syms.push_back({add_str("ftl_live_text"), 0x12, 0, SecText, 0, img.code_size});
+        syms.push_back({add_str("ftl_live_revision"), 0x11, 0, glob_sec[g], glob_off[g], m.globals[g].size});
+    } else {
+        if (!m.main || m.main->text_pos < 0) fatal("write_object: missing entry function");
+        syms.push_back({add_str(m.main->name), 0x12, 0, SecText, 0, fs.front().first});
+    }
 
     UnorderedMap<const Function*, u32> ext_sym;
     for (const Reloc& r : img.relocs) {

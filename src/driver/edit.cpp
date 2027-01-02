@@ -8,12 +8,14 @@ struct EditSession {
     int jobs = 0;
     String file, prefix;
     usize lines = 0;
+    Live::Build live;
     Ftl::Backend::FuncCodeCache funcs;
     String pack;
     int pack_fd = -1;
 
     void finish() {
         using namespace Ftl;
+        if (live.link.session && pack_fd >= 0) live.save(pack_fd);
         if (funcs.fresh.empty()) return;
         if (pack_fd >= 0) write_all(pack_fd, BuildCache::encode_pack(funcs.fresh));
         if (funcs.verify)
@@ -74,24 +76,31 @@ struct EditSession {
         if (diag_errors()) diag_finish();
         const char* verify = std::getenv("FTLC_CACHE_VERIFY");
         funcs.verify = verify && *verify && std::strcmp(verify, "0") != 0;
+        if (opt.live) live.link.session = Hasher().field(opt.output).add_u64(Clock::now().time_since_epoch().count()).finish().lo | 1;
         std::puts("ready");
         std::fflush(nullptr);
         char command[32];
         while (std::fgets(command, sizeof command, stdin)) {
             StringView cmd(command);
             if (cmd == "quit\n") break;
-            if (cmd != "check\n" && cmd != "build\n") fatal("--edit expects check, build or quit");
+            bool update = opt.live && cmd == "update\n";
+            if (update && live.index.empty()) fatal("--live needs a successful build before update");
+            if (opt.live && !live.index.empty() && cmd == "build\n") fatal("--live: restart to rebuild the host");
+            if (!update && cmd != "check\n" && cmd != "build\n") fatal("--edit expects check, build or quit");
             if (cmd == "build\n" && opt.syntax_only) fatal("--edit -fsyntax-only accepts check or quit");
 #if defined(__linux__) || defined(__APPLE__)
             // The first successful build sends a private code pack back to
             // this checkpoint. Later children inherit it read-only. A short
             // write, a crash, or a failed compile cannot publish a partial pack.
             if (cmd == "build\n" && pack.empty()) pack_fd = Run::temp_fd(temp_root());
+            if (opt.live && cmd == "build\n" && pack_fd < 0) fatal("--live: cannot create host index");
+            if (update) ++live.link.revision;
             pid_t pid = Run::fork_child();
             if (!pid) {
                 set_jobs(jobs);
                 opt.syntax_only = cmd == "check\n";
-                if (!opt.syntax_only && (pack_fd >= 0 || !pack.empty())) Backend::func_code_cache = &funcs;
+                if (update) opt.output += ".update";
+                if (!opt.live && !opt.syntax_only && (pack_fd >= 0 || !pack.empty())) Backend::func_code_cache = &funcs;
                 validate();
                 String fresh = read_source(file.c_str());
                 if (!fresh.starts_with(prefix)) EditInput::restart("include prologue");
@@ -105,7 +114,8 @@ struct EditSession {
             if (pack_fd >= 0) {
                 if (status == 0) {
                     pack = Run::read_whole_fd(pack_fd);
-                    if (!BuildCache::decode_pack(pack, funcs.old)) funcs.old.clear(), pack.clear();
+                    if (opt.live) live.restore(pack), pack.clear();
+                    else if (!BuildCache::decode_pack(pack, funcs.old)) funcs.old.clear(), pack.clear();
                 }
                 close(pack_fd);
                 pack_fd = -1;

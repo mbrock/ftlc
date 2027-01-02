@@ -19,6 +19,7 @@
 #include "plugin/emit.h"
 #include "plugin/load.h"
 #include "front/parser.h"
+#include "ir/builder.h"
 #include "ir/lower.h"
 #include "support/parallel.h"
 #include "support/scan.h"
@@ -283,6 +284,7 @@ struct Options {
     bool emit_ir = false;
     bool native_object = false;
     bool edit = false;
+    bool live = false;
     bool c_first = false;
     bool time_phases = false;
     bool time_json = false;
@@ -420,6 +422,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
 #if (defined(__linux__) || defined(__APPLE__)) && (defined(FTL_OS_MACOS) || defined(FTL_OS_LINUX))
      "--edit\tkeep the parsed prefix for edits to the last C++ input\n"
      "\tread check, build or quit on stdin (Linux builds require --native-object)\n"
+     "--live\tbuild a live host once, then read update commands for body edits (-O0)\n"
      "--c-first\tparse the C units before C++ so an edit checkpoint can retain both\n"
 #endif
      "-MD, -MMD\talso write make dependencies (.d), as gcc does\n"
@@ -1150,6 +1153,7 @@ Options parse_args(int argc, char** argv) {
 #endif
 #if (defined(__linux__) || defined(__APPLE__)) && (defined(FTL_OS_MACOS) || defined(FTL_OS_LINUX))
         else if (a == "--edit") o.edit = true;
+        else if (a == "--live") o.live = o.edit = true;
         else if (a == "--c-first") o.c_first = true;
 #endif
         else if (a.starts_with("-I") && (a.size() > 2 || i + 1 < argc))
@@ -3089,6 +3093,7 @@ static void report_missed_tail_calls(const ThinVec<Ftl::IR::MustTail>& list) {
     if (lift) diag_set_no_warnings(true);
 }
 
+#include "driver/live.cpp"
 #include "driver/edit.cpp"
 static EditSession* editing = nullptr;
 
@@ -3430,6 +3435,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (editing) {
         if (!lx.edit->macros || !lx.plugins_used.empty()) EditInput::restart("unsupported inputs");
         lx.edit->map = user_map;
+        if (opt.live) parse_setup.edit_bodies = &editing->live.source;
         lx.edit->next = [&] {
             String body = editing->request(opt);
             parse_setup.syntax_only = opt.syntax_only;
@@ -3550,7 +3556,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     static const Program* linked = nullptr;
     linked = &prog;
     if (!dropped_members.empty()) IR::undefined_vars_hook = [] { link_again(*linked, {}); };
+    if (opt.live) editing->live.scan(prog, lo);
     IR::Module mod = IR::lower(prog, lo);
+    if (opt.live) editing->live.bind(prog, mod, undefined_uses);
     if (opt.pgo != Options::Pgo::None) {
         String path = opt.profile.empty() ? opt.output + ".ftlprof" : opt.profile;
         if (String cwd = current_dir(); !path.starts_with("/") && !cwd.empty()) path = cwd + "/" + path;
@@ -3606,6 +3614,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.frame_pointer = opt.link.frame_pointer;
     co.pie = opt.link.pie && !opt.link.glibc_bridge;
     co.native_object = opt.native_object;
+    if (opt.live) co.live = &editing->live.link;
     Backend::Executable exe(co);
     bool inline_notes = opt.opt_level > 0 && warn_on(Warn::Perf);
     if (inline_notes) IR::collect_inline_notes(true);
@@ -3947,6 +3956,9 @@ int main_on_large_stack(int argc, char** argv) {
     if (wp.source_dep_target && opt.deps && opt.input)
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
     if (opt.edit) {
+        if (opt.live && (opt.opt_level || opt.syntax_only || opt.link.debug || opt.link.glibc_bridge
+                        || !((target_os_linux && target_is_x64) || target_os_macos)))
+            option_error("--live needs -O0 without debug info on x64 Linux or Apple Silicon");
         if (target_os_linux && !opt.native_object && !opt.syntax_only)
             option_error("--edit on Linux requires --native-object or -fsyntax-only");
         if (opt.inputs.empty() || opt.compile_only || opt.assembly

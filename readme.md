@@ -2,6 +2,11 @@
 
 FTLC is a fast C23 and C++23 compiler with its own runtime and library.
 
+This branch is the **Filnix development fork** of FTLC 0.5.9. Try
+[live C++ replacement](examples/live/README.md) in a running program or
+see [Moppe's edit sessions and native units](examples/moppe/README.md).
+Build from source for these experiments. The installer below installs upstream FTLC.
+
 - Tested against GCC and Clang on tens of millions of programs and real-world projects.
 - Zero dependencies; static executables for x86-64 Linux (best support), arm64 Linux, macOS,
   Windows and WebAssembly (WASI).

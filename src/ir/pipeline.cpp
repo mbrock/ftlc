@@ -976,7 +976,8 @@ void optimize(Module& m, int level, FunctionSink* sink) {
             for (Function* g : m.funcs) g->grows = false;
             break;
         }
-    fold_unwritten_globals(m);
+    // A later body can write a global the original program only read.
+    if (!m.live) fold_unwritten_globals(m);
     if (level == 0) {
         Vec<u8> folded(m.funcs.size(), 0);
         CallScan scan{Vec<Vec<Function*>>(m.funcs.size()), Vec<u8>(m.funcs.size(), 0)};
@@ -1001,7 +1002,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
             if (lower & scan_mem_calls) lower_mem_builtins(f);
             if (lower & scan_bit_calls) lower_bit_builtins(m, f);
         });
-        if (coroutines || contains(folded, u8{1})) {
+        if (!m.live && (coroutines || contains(folded, u8{1}))) {
             Vec<Function*> before = m.funcs;
             drop_uncalled_functions(m, scan.callees);
             usize kept = 0;
@@ -1013,7 +1014,8 @@ void optimize(Module& m, int level, FunctionSink* sink) {
             scan.callees.resize(kept);
             scan.vector_insts.resize(kept);
         }
-        bool inlined = inline_calls(m, true, &scan);
+        // Keep the original ABI and callable entry for each live import.
+        bool inlined = !m.live && inline_calls(m, true, &scan);
         if (any_of(m.funcs, [](Function* f) { return f->reg_ret && f->naked_asm; })) {
             for (Function* f : m.funcs) f->reg_ret &= f->naked_asm;
             return_in_registers(m, false);

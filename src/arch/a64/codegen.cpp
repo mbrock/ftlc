@@ -4697,6 +4697,7 @@ void Executable::begin(IR::Module& m) {
         lse_global = i32(m.globals.size());
         m.globals.push_back(std::move(lse));
     }
+    if (opts_.live && opts_.live->revision) return;
     if constexpr (target_os_macos) {
         for (u32 k = 0; k < 3; ++k) a.ins(mov_reg(1, 19 + k, k));
     } else if (!glibc_bridge) {
@@ -4871,6 +4872,7 @@ void Executable::write(const char* path) {
         }
     }
     link.code = reinterpret_cast<u8*>(text.data()), link.code_size = text.size() * 4;
+    if (opts_.live) opts_.live->link(link, m);
     write_executable(path, link, m);
 }
 

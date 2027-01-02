@@ -22,6 +22,10 @@ struct LowerOptions {
     bool call_scan = false;
     bool nonnull = false;
     bool link = false;
+    // For a live revision, stop at definitions already resident in the host.
+    const Vec<Func*>* patch = nullptr;
+    const Vec<u8>* resident = nullptr;
+    UnorderedMap<Func*, Function*>* live_symbols = nullptr;
     const Vec<String>* units = nullptr;
     UnorderedSet<const Func*>* reached = nullptr;
     Vec<UndefinedUse>* undefined = nullptr;

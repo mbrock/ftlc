@@ -875,6 +875,7 @@ struct Module {
     i64 exc_flag = -1;
     bool lazy_guards = false;
     bool global_uses_ready = false;
+    bool live = false;
     bool avx2 = false;
     bool zmm = false;
     bool popcnt = false;

@@ -9,8 +9,11 @@
 
 namespace Ftl::Backend {
 
+struct LiveLink;
+
 struct CodegenOptions {
     const char* input = nullptr;
+    LiveLink* live = nullptr;
     bool optimize = false;
     bool pie = false;
     u64 isa = 0;
@@ -145,6 +148,7 @@ struct LinkImage {
     u32 code_align = 16, entry = 0;
     Vec<Reloc> relocs;
     i32 tcb = -1;
+    i32 revision = -1; // Writable descriptor exported by a live module.
     bool debug = false;
     bool symbols = false;
     bool cxx = true;
@@ -155,6 +159,16 @@ struct LinkImage {
     Vec<ImportLibrary> imports;
     Vec<Pair<String, u32>> exports;
 #endif
+};
+
+struct LiveLink {
+    u64 session = 0, revision = 0;
+    IR::Function* anchor = nullptr;
+    i32 state = -1;
+    Vec<IR::Function*> slots;
+    UnorderedMap<IR::Function*, i64> imports;
+    Vec<u8> code;
+    void link(LinkImage& img, IR::Module& m);
 };
 
 Vec<Pair<const char*, String>> dwarf_sections(

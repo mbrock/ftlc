@@ -651,7 +651,11 @@ void Parser::finish_exceptions() {
     Vec<u8> catchable(exc_types_.size() + 1, 1);
     Vec<Expr*> rewritten;
     ThrowFilter tf;
-    if (prog_.uncaught && !catch_all_ && !has_coro_) {
+    auto* edit = parse_setup.edit_bodies;
+    // Rewriting an uncaught throw to terminate depends on the whole caller
+    // graph. A live caller may change, so keep the ordinary exception path.
+    if (edit) prog_.has_handlers = true;
+    else if (prog_.uncaught && !catch_all_ && !has_coro_) {
         for (usize a = 0; a < exc_types_.size(); ++a) {
             catchable[a + 1] =
                 any_of(caught_types_, [&](int c) { return catches(a, usize(c) - 1); });
@@ -661,15 +665,19 @@ void Parser::finish_exceptions() {
     if (has_coro_) {
         u32 co_destroy = interner().intern("__ftl_co_destroy");
         for (Func* f : prog_.funcs) {
-            f->strict_noexcept = false;
+            if (f->strict_noexcept) f->strict_noexcept = false;
             if (f->name == co_destroy && !f->body) f->exc_checks = true;
         }
     }
     for (Func* f : asm_calls_out_) f->may_throw |= !f->is_noexcept;
     Vec<Pair<Func*, Vec<Func*>>> graph;
     Vec<Pair<u32, Vec<TryCalls>>> tries;
-    for (Func* f : prog_.funcs)
+    for (Func* f : prog_.funcs) {
+        // Old definitions are fixed points. Propagate through the new
+        // subgraph, then reject any change to the host's exception facts.
+        if (edit && edit->reuse_exceptions && usize(f->id) < edit->prefix.size() && edit->prefix[f->id] == f) continue;
         if (f->body && !f->may_throw) graph.push_back({f, {}});
+    }
     // Bodies can share expressions. Read them in parallel, but commit throw
     // rewrites only after the caller graph rules out a noexcept barrier.
     auto collect = [&](ThrowFilter filter) {
@@ -762,8 +770,8 @@ void Parser::finish_exceptions() {
     for (Func* f : prog_.funcs)
         if (Func* t = f->link) {
             while (t->link) t = t->link;
-            f->may_throw |= t->may_throw;
-            f->exc_checks |= t->exc_checks;
+            if (t->may_throw && !f->may_throw) f->may_throw = true;
+            if (t->exc_checks && !f->exc_checks) f->exc_checks = true;
         }
 }
 

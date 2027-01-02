@@ -24,6 +24,15 @@ Program Parser::run() {
                 // order, but no longer copies every page holding an unchanged local.
                 if (!parse_setup.syntax_only)
                     for (Func* f : prog_.funcs) f->number_locals();
+                if (auto* edit = parse_setup.edit_bodies) {
+                    for (Func* f : prog_.funcs) {
+                        f->id = i32(edit->prefix.size());
+                        edit->prefix.push_back(f->body ? f : nullptr);
+                    }
+                    i32 id = 0;
+                    for (Var* g : prog_.globals)
+                        if (g) g->id = id++; // The parser removes unfilled lazy slots at the end.
+                }
                 LexResult body;
                 body.strings.swap(lx_.strings);
                 lex_edit(*e, body);
@@ -54,6 +63,10 @@ Program Parser::run() {
                 lx_.macro_at.insert(lx_.macro_at.end(), body.macro_at.begin(), body.macro_at.end());
                 pos_ += e->room - body.tokens.size();
                 std::copy(body.tokens.begin(), body.tokens.end(), toks_.data() + pos_);
+                if (auto* edit = parse_setup.edit_bodies) {
+                    edit->first = pos_;
+                    edit->tokens = std::move(body.tokens);
+                }
                 peek_lim_ = 0;
                 lx_.edit = nullptr;
                 continue;
