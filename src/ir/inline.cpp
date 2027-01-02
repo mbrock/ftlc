@@ -576,6 +576,11 @@ class Inliner {
     void inline_call(Inst* call) {
         Function& g = *call->callee;
         if (Facts::on) [[unlikely]] Facts::inlined(f_, g, call);
+        // A by-value argument's slot was reusable after this call. Once
+        // the call disappears a nested call can return a reference to the
+        // argument, keeping it live past its last direct use in the IR.
+        for (Inst* a : call->ops)
+            if (a->call_copy) a->call_copy = false;
         if (splice && inline_straight(call)) return;
         flush_splices();
         take_flags(g);

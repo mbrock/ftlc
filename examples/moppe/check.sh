@@ -36,6 +36,16 @@ Fn load();
 }
 using V = float __attribute__((ext_vector_type(3)));
 static_assert(sizeof(V) == 16 && alignof(V) == 16);
+// The reference into the first by-value argument survives the second call,
+// even after inlining removes the call that owned both copies.
+struct Direction { V v; };
+__attribute__((noinline)) const V& coords(const Direction& a) { return a.v; }
+__attribute__((noinline)) float height(Direction b) { return b.v[1]; }
+__attribute__((always_inline)) float mix(Direction a, Direction b) {
+    const V& held = coords(a);
+    float scale = height(b);
+    return (held * scale)[0];
+}
 struct Tag {};
 template<unsigned long I> int get(int) { return 1; }
 template<auto X> int get(int) { return 2; }
@@ -84,6 +94,8 @@ int main() {
     if (get<Tag{}>(2) != 2) return 1;
     V a{1,2,3}, b{2,3,5}, c = a + b * 2.f;
     if (c[0] != 5 || c[1] != 8 || c[2] != 13) return 2;
+    Direction from{{2, 3, 4}}, to{{5, 7, 9}};
+    if (mix(from, to) != 14) return 7;
     if (load()(1,2,3,4,5,6,7,0.5) != 7654321.5) return 3;
     Decoder d{};
     init(&d);
