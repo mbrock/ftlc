@@ -203,9 +203,28 @@ inline usize bracket_open(const Token* t, usize k, usize lo = 0) {
     return open_scan(t, k, lo);
 }
 
+// A session keeps the include prologue and reparses the code after it.
+// The lexer retains the macros in force there, not the macros of the last
+// translation unit (a mixed link still has C files after the C++ files).
+struct EditInput {
+    usize unit = 0, room = 0;
+    u32 prefix_lines = 0, line = 0;
+    i64 counter = 0;
+    usize coro_words = 0;
+    bool exceptions = false;
+    Shared<void> macros;
+    const Vec<LineMapEntry>* map = nullptr;
+    Function<String()> next;
+    [[noreturn]] static void restart(const char* reason) {
+        std::fprintf(stderr, "ftlc: edit checkpoint invalid: %s\n", reason);
+        std::exit(3);
+    }
+};
+
 struct LexResult {
     Vec<Token> tokens;
     Vec<String> strings;
+    EditInput* edit = nullptr;
     UnorderedMap<u64, String> asm_regs;
     UnorderedMap<u64, u32> asm_labels;
     Vec<String> includes;
@@ -431,6 +450,7 @@ extern Vec<Pair<String, String>> macro_prefix_map;
 extern Vec<Pair<u32, String>> unit_base_files;
 void lex(StringView src, LexResult& out, bool lazy_bodies = false,
          void (*before_output)(void*, const Token*, usize, LexResult&) = nullptr, void* hook_arg = nullptr);
+void lex_edit(EditInput& edit, LexResult& out);
 void lex_plugin_support(StringView text, Vec<Token>& toks, Vec<String>& strs);
 void lex_code(const StringView& code, SrcLoc at, LexResult& out, Vec<Token>& toks);
 void lex_source(const char* b, const char* e, SrcLoc at, LexResult& out, Vec<Token>& toks);

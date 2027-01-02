@@ -1,0 +1,77 @@
+"""A warm edit must agree with a fresh compiler, including its relocations."""
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+
+out = Path(sys.argv[1])
+header, main, other = (out / name for name in ('scale.h', 'edit.cpp', 'other.c'))
+warm, cold, exe = (out / name for name in ('warm.o', 'cold.o', 'edit'))
+first = out / 'first.cpp'
+first.write_text('int before() { return 42; }\n')
+header.write_text('''#define SCALE(x) ((x) * 17)
+#define TITLE "from header"
+#define CHECK_LINE __LINE__
+constexpr int first = __COUNTER__;
+''')
+other.write_text('''#define SCALE(x) ((x) * 21)
+const char* name(void) { return "from C"; }
+int times(int x) { return SCALE(x); }
+''')
+prefix = '#include "scale.h"\n'
+body = '''extern "C" const char* name();
+extern "C" int times(int);
+static_assert(__COUNTER__ == first + 1);
+static_assert(CHECK_LINE == 5);
+static_assert(__INCLUDE_LEVEL__ == 0);
+int main() {
+    if (TITLE[5] != 'h' || name()[5] != 'C') return 1;
+    return SCALE(3) + times(2) != 93;
+}
+'''
+main.write_text(prefix + body)
+args = [os.environ['FTLC'], '-std=c++23', '-O0', '--native-object', other, first, main]
+with sp.Popen([*args, '--edit', '-o', warm], stdin=sp.PIPE, stdout=sp.PIPE, text=True) as session:
+    def expect(line):
+        actual = session.stdout.readline().strip()
+        if actual != line:
+            raise SystemExit(f'expected {line!r}, got {actual!r}')
+
+    def request(text, status, command='check'):
+        main.write_text(text)
+        session.stdin.write(command + '\n')
+        session.stdin.flush()
+        expect(f'result {status}')
+
+    expect('ready')
+    for edit in (body, body.replace('return SCALE(3)', 'const char* s = "two";\n    return SCALE(s[0] - 113)'),
+                 body.replace('return SCALE(3)', '#if defined(TITLE)\n    return SCALE(3)') + '#else\n#error bad\n#endif\n'):
+        request(prefix + edit, 0, 'build')
+        sp.run([*args, '-o', cold], check=True)
+        if warm.read_bytes() != cold.read_bytes():
+            raise SystemExit('warm edit differs from clean object')
+        sp.run(['cc', warm, '-lm', '-o', exe], check=True)
+        sp.run([exe], check=True)
+        request(prefix + edit.replace('times(2)', 'missing()'), 1)
+    request(prefix + body, 0)
+    request('#include "different.h"\n' + body, 3)
+    request(prefix + '#define SCALE(x) 0\n' + body, 3)
+    request(prefix + '#include "different.h"\n' + body, 3)
+    request(prefix + body, 0)
+    first.write_text('int before() { return 43; }\n')
+    request(prefix + body, 3, 'build')
+    first.write_text('int before() { return 42; }\n')
+    header.write_text(header.read_text().replace('17', '19'))
+    request(prefix + body, 3, 'build')
+    session.stdin.write('quit\n')
+    session.stdin.flush()
+    if session.wait() != 0:
+        raise SystemExit('edit session failed')
+
+header.write_text('#pragma pack(push, 1)\n')
+main.write_text(prefix + 'struct Data { char x; int y; }; static_assert(sizeof(Data) == 5);\n')
+check = [os.environ['FTLC'], '-std=c++23', '-fsyntax-only', main]
+sp.run(check, check=True)
+packed = sp.run([*check, '--edit'], input='check\nquit\n', text=True, stdout=sp.PIPE)
+if packed.returncode != 3 and packed.stdout != 'ready\nresult 3\n':
+    raise SystemExit('a header that leaves packing active must request a clean build')

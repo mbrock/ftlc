@@ -282,6 +282,7 @@ struct Options {
     u8 strict_ansi = 0;
     bool emit_ir = false;
     bool native_object = false;
+    bool edit = false;
     bool time_phases = false;
     bool time_json = false;
     bool strict_std = false;
@@ -412,6 +413,11 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-P\twith -E: no line markers\n"
      "-dM\twith -E: print the macros defined at the end\n"
      "-fsyntax-only\tcheck the program, write nothing\n"
+#if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX) && defined(__linux__)
+     "--native-object\twrite a host-linkable ELF object for the program\n"
+     "--edit\tkeep the parsed prefix for edits to the last C++ input\n"
+     "\twith --native-object or -fsyntax-only; read check, build or quit on stdin\n"
+#endif
      "-MD, -MMD\talso write make dependencies (.d), as gcc does\n"
      "-MF -MT -MQ -MP\tthe dependency file's name, targets, phony rules\n"
      "-l<name>, -L<dir>\tlink lib<name>.a, made by ftlc, from <dir>; -lm,\n"
@@ -1137,6 +1143,9 @@ Options parse_args(int argc, char** argv) {
         } else if (a == "--emit-ir") o.emit_ir = true;
 #if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
         else if (a == "--native-object") o.native_object = o.link.pie = true;
+#if defined(__linux__)
+        else if (a == "--edit") o.edit = true;
+#endif
 #endif
         else if (a.starts_with("-I") && (a.size() > 2 || i + 1 < argc))
             o.include_dirs.push_back(a.size() > 2 ? a.substr(2) : String(argv[++i]));
@@ -3075,6 +3084,9 @@ static void report_missed_tail_calls(const ThinVec<Ftl::IR::MustTail>& list) {
     if (lift) diag_set_no_warnings(true);
 }
 
+#include "driver/edit.cpp"
+static EditSession* editing = nullptr;
+
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
     using namespace Ftl;
@@ -3117,6 +3129,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     if (u.cxx == (c == 1)) by_lang.push_back(std::move(u));
             units->swap(by_lang);
         }
+        if (editing) editing->prepare(*units);
         const Unit* first_c = nullptr;
         for (const Unit& u : *units)
             if (!u.cxx && !first_c) first_c = &u;
@@ -3246,6 +3259,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!Ftl::target_is_x64 && x87_long_double) Ftl::fatal("-fx87-long-double: the x87 80-bit type exists on x86-64 only");
 
     LexResult lx;
+    if (editing) lx.edit = &editing->input;
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
     sel.all |= every_header;
     auto [img, img_size] = library_image();
@@ -3405,9 +3419,20 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!object && !lx.plugins_used.empty())
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
-    parse_setup.main_optional = opt.assembly || object || opt.reactor;
+    parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.syntax_only;
     parse_setup.native_object = opt.native_object;
+    if (editing) {
+        if (!lx.edit->macros || !lx.plugins_used.empty()) EditInput::restart("unsupported inputs");
+        lx.edit->map = user_map;
+        lx.edit->next = [&] {
+            String body = editing->request(opt);
+            t0 = t1 = stamp();
+            l0 = l1 = loops();
+            return body;
+        };
+    }
     Program prog = parse(lx, user_start, cxx);
+    if (lx.edit) EditInput::restart("missed body boundary");
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
     Vec<Token>().swap(lx.tokens);
@@ -3912,6 +3937,23 @@ int main_on_large_stack(int argc, char** argv) {
     catch_crashes(opt.inputs);
     if (wp.source_dep_target && opt.deps && opt.input)
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
+    if (opt.edit) {
+        if (!(opt.native_object || opt.syntax_only) || opt.inputs.empty() || opt.compile_only || opt.assembly
+            || opt.preprocess || opt.deps || opt.emit_ir || !opt.libs.empty() || opt.fix != FixMode::Off
+            || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty() || !opt.facts.empty() || !opt.plugin_out.empty()
+            || any_of(opt.inputs, [](const char* p) { return is_object_path(p) || StringView(p) == "-"; }))
+            option_error("--edit requires --native-object or -fsyntax-only and source inputs");
+        EditSession session;
+        editing = &session;
+        session.file = opt.inputs.back();
+        // No worker pool or arena prefetch thread may be live at fork.
+        session.jobs = jobs();
+        set_jobs(1);
+        Track::recorder = &session.deps;
+        // The thread that normally joins this large-stack thread is not
+        // present in a request child. Terminate the process, not just it.
+        std::exit(compile_main(opt));
+    }
     BuildCache::Config cache_cfg = BuildCache::config(cache_flag);
     Hash128 key, pack_key;
     if (cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key)) {
@@ -4169,7 +4211,7 @@ int compile_main(Options& opt) {
         }
         return status;
     }
-    if (opt.compile_only || opt.syntax_only) {
+    if (opt.compile_only || (opt.syntax_only && !opt.edit)) {
         if (!opt.facts.empty() && opt.compile_only && !Ftl::diag_no_warnings())
             Ftl::diag_driver_message(false, "--facts is written by the link: an object leaves optimization to it");
         Vec<const char*> sources;
@@ -4217,7 +4259,7 @@ int compile_main(Options& opt) {
             );
         libs_linked |= !lib_units[l].empty();
     }
-    if (opt.inputs.size() == 1 && !is_object_path(opt.input) && !libs_linked
+    if (!opt.edit && opt.inputs.size() == 1 && !is_object_path(opt.input) && !libs_linked
         && input_lang(opt, opt.input) < Options::Lang::Asm)
         return compile(opt, nullptr, nullptr);
     Vec<Unit> units;

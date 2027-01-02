@@ -639,6 +639,11 @@ class Parser : TokenCursor, ParseState, SoftState {
                 for (usize j = co_drop.size(); j-- > 0;) shift_token_tables(co_drop[j], -1);
                 peek_lim_ = 0;
             }
+            if (lx.edit) {
+                has_exc_ |= lx.edit->exceptions;
+                has_coro_ |= lx.edit->coro_words != 0;
+                co_words += lx.edit->coro_words;
+            }
             if (has_coro_) has_exc_ = true, prog_.has_handlers = true;
             if (has_coro_) coro_room = 2 * (toks_.size() - user_start) + 512 * co_words;
             sym_co_await_ = sym_aw;

@@ -6,6 +6,8 @@
 
 namespace Ftl {
 
+static void strip_attributes(LexResult& lx, usize from, bool cxx);
+
 Program Parser::run() {
     if (has_exc_) init_exceptions();
     install_diag_context();
@@ -15,6 +17,43 @@ Program Parser::run() {
     defer_dispatchers_ = tu_main_lines_ && !unit_langs_ && !cxx();
     while (peek().kind != Tok::Eof) {
         if (tu_main_lines_) {
+            if (EditInput* e = lx_.edit; e && tu_count_ == e->unit && peek().line == e->line && peek().kind == Tok::Semi) {
+                if (pos_ + e->room >= prog_end_ || toks_[pos_ + e->room - 1].line != e->line)
+                    EditInput::restart("unexpected token boundaries");
+                LexResult body;
+                body.strings.swap(lx_.strings);
+                lex_edit(*e, body);
+                strip_attributes(body, 0, true);
+                body.strings.swap(lx_.strings);
+                if (!body.attrs.empty() || !body.pragma_targets.empty() || !body.asm_regs.empty() || !body.asm_labels.empty()
+                    || body.restrict_forms || body.may_alias || body.plugin_attr_lists || !body.weak_vars.empty()
+                    || !body.host_attrs.empty())
+                    EditInput::restart("attributes or assembly");
+                usize coroutines = 0;
+                bool exceptions = false;
+                for (const Token& t : body.tokens)
+                    if (t.kind == Tok::Ident) {
+                        exceptions |= t.sym == S_throw || t.sym == S_try || exc_library_word(t.sym);
+                        if (t.sym == sym_co_await_ || t.sym == sym_co_return_ || t.sym == sym_co_yield_)
+                            ++coroutines;
+                        if ((lex_options.contracts || lex_options.cxx26) && t.sym - S_contract_assert <= S_pre - S_contract_assert)
+                            EditInput::restart("contract");
+                        if (t.sym == sym_tu_end_ || (t.sym == sym_co_await_ && &t != body.tokens.data()
+                                && (&t)[-1].kind == Tok::Ident && (&t)[-1].sym == S_operator))
+                            EditInput::restart("program-wide declaration");
+                        if (library_left_out(lx_.lib_load, t.sym)) EditInput::restart("library selection");
+                    }
+                if (coroutines != e->coro_words || (!has_exc_ && exceptions) || (e->exceptions && !exceptions))
+                    EditInput::restart("program-wide language features");
+                body.tokens.pop_back(); // The original unit terminator stays in place.
+                if (body.tokens.size() > e->room) EditInput::restart("token capacity");
+                lx_.macro_at.insert(lx_.macro_at.end(), body.macro_at.begin(), body.macro_at.end());
+                pos_ += e->room - body.tokens.size();
+                std::copy(body.tokens.begin(), body.tokens.end(), toks_.data() + pos_);
+                peek_lim_ = 0;
+                lx_.edit = nullptr;
+                continue;
+            }
             if (peek().kind == Tok::Ident && peek().sym == sym_tu_end_) {
                 next();
                 end_translation_unit();
@@ -113,7 +152,7 @@ Program Parser::run() {
         for (const char* f : {"__ftl_ssp_init", "__stack_chk_fail"}) prog_.roots.push_back(rt(f));
     if (glibc_bridge) prog_.roots.push_back(rt("__ftl_glibc_bridge_start"));
     drain_lazy();
-    if (parse_setup.main_optional && cxx() && !tu_main_lines_)
+    if (parse_setup.main_optional && cxx() && (!tu_main_lines_ || tu_count_ == 0))
         for (usize i = 0; i < poly_classes_.size(); ++i) {
             for (Func* m : poly_classes_[i]->sd->methods)
                 if (m->is_virtual && !m->body && m->lazy && !m->runtime && !m->implicit && !m->inst_of && m->loc.line

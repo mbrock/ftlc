@@ -295,6 +295,8 @@ static void finish_tokens(
                             pack_unit_ended = true;
                             break;
                         }
+                        if (pack && out.edit && x.kind == Tok::Semi && x.line == out.edit->line)
+                            EditInput::restart("active pragma pack");
                         if (x.kind == Tok::KwStruct || x.kind == Tok::KwClass
                             || (x.kind == Tok::Ident && x.sym == S_union))
                             toks[k].suffix = pack;
@@ -381,6 +383,39 @@ static void finish_tokens(
     }
     toks.resize(w);
     toks.insert(toks.end(), res.begin(), res.end());
+}
+
+void lex_edit(EditInput& edit, LexResult& out) {
+    String text = edit.next();
+    // The body is ordinary C++, in the same line map and macro environment
+    // as the original unit. Directives may change the include plan itself.
+    u32 line = edit.line;
+    for (usize at = 0; at < text.size();) {
+        usize endl = text.find('\n', at);
+        diag_set_line_text(line++, text.substr(at, endl - at));
+        if (endl == String::npos) break;
+        at = endl + 1;
+    }
+    lex_options.line_map = edit.map;
+    lex_options.spellings = true;
+    Vec<Token> raw;
+    RawLexer rl(text, out, raw);
+    rl.line = edit.line;
+    rl.run();
+    if (rl.needs_splice || !out.plugin_uses.empty()) EditInput::restart("splice or plugin");
+    for (const Token& t : raw)
+        if (t.kind == Tok::PluginLit) EditInput::restart("plugin literal");
+    auto table = std::static_pointer_cast<MacroTable>(edit.macros);
+    table->text_lx = &out;
+    Preprocessor pp(TokenSpan(raw), out.tokens, out, table);
+    pp.next_counter = edit.counter;
+    pp.strict_directives = pp.edit_tail = true;
+    pp.run();
+    for (const Token& t : out.tokens)
+        if (t.kind == Tok::Ident && t.sym == static_name("_Pragma")) EditInput::restart("pragma");
+    finish_tokens(out.tokens, out, 0, true);
+    lex_options.line_map = nullptr;
+    lex_options.spellings = false;
 }
 
 static Vec<const char*> chunk_starts(const char* b, const char* e, usize size, Vec<const char*>& lines) {

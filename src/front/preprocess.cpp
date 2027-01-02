@@ -2029,6 +2029,7 @@ struct Preprocessor {
     bool exc_coro_body = false;
     bool exc_lib_body = false;
     bool strict_directives = false;
+    bool edit_tail = false;
     bool use_filter = false;
     Vec<u8> maybe_macro;
     void note_name(u32 sym, u8 bit) {
@@ -2941,6 +2942,7 @@ struct Preprocessor {
     i64 query_value(StringView q, const String& arg, bool angled) const {
         i64 r = 0;
         if (q.starts_with("__has_include")) {
+            if (edit_tail) EditInput::restart("include query");
             if (program_files) {
                 static Mutex mu;
                 std::unique_lock<Mutex> lock(mu, std::defer_lock);
@@ -3062,6 +3064,7 @@ struct Preprocessor {
                 continue;
             }
             static const u32 sym_has_embed = static_name("__has_embed");
+            if (edit_tail && t.kind == Tok::Ident && t.sym == sym_has_embed) EditInput::restart("embed query");
             if (program_files && t.kind == Tok::Ident && t.sym == sym_has_embed && in[i + 1].kind == Tok::LParen) {
                 end_trial();
                 i += 2;
@@ -3514,10 +3517,13 @@ struct Preprocessor {
         ++i;
         if (at_line_end()) return;
         if (in[i].kind == Tok::EmbedLit) {
+            if (edit_tail) EditInput::restart("include");
             if (program_files) return include_program_file(in[i].loc());
             fatal(in[i].loc(), "'{}' file not found", lx.strings[in[i + 1].str].substr(1));
         }
         StringView d = directive_str();
+        if (edit_tail && d != "if" && d != "ifdef" && d != "ifndef" && d != "elif" && d != "else" && d != "endif")
+            EditInput::restart("preprocessor directive");
         SrcLoc loc = in[i].loc();
         bool marker = d.empty() && in[i].kind == Tok::IntLit;
         if (!marker) ++i;
@@ -4405,8 +4411,8 @@ struct Preprocessor {
                 c.kind = Tok::IntLit;
                 c.suffix = 0;
                 c.ival = t.sym == builtin_syms[BCounter] ? next_counter++
-                    : program_files                  ? i64(frames.size())
-                                              : include_level(use_line(t));
+                    : program_files || edit_tail         ? i64(frames.size())
+                                                         : include_level(use_line(t));
                 if (t.sym == builtin_syms[BCounter] && !open_reads.empty() && !replaying) {
                     read_log.push_back({0, 0, 4, {}});
                     if (share) note_dep(t.sym, {});
@@ -4919,12 +4925,15 @@ struct Preprocessor {
         Vec<String> moved(n);
         for (usize j = 0; j < n; ++j) moved[to[j] - strings_from] = std::move(lx.strings[strings_from + j]);
         for (usize j = 0; j < n; ++j) lx.strings[strings_from + j] = std::move(moved[j]);
-        for (Token *p = dst->data() + base, *e = dst->data() + dst->size(); p < e; ++p) {
-            Token& t = *p;
+        auto remap = [&](Token& t) {
             if (t.spelling > strings_from) t.spelling = to[t.spelling - 1 - strings_from] + 1;
-            if (t.kind != Tok::StrLit && t.kind != Tok::PPNumber && t.kind != Tok::EmbedLit) continue;
+            if (t.kind != Tok::StrLit && t.kind != Tok::PPNumber && t.kind != Tok::EmbedLit) return;
             if (t.str >= strings_from) t.str = to[t.str - strings_from];
-        }
+        };
+        for (Token *p = dst->data() + base, *e = dst->data() + dst->size(); p < e; ++p) remap(*p);
+        if (lx.edit && lx.edit->macros)
+            for (auto& [sym, m] : static_cast<MacroTable*>(lx.edit->macros.get())->map)
+                for (Token& t : m.body) remap(t);
     }
     void start_program_files(ProgramFiles* pf) {
         program_files = pf;
@@ -4963,6 +4972,27 @@ struct Preprocessor {
             for (const MacroTable::Lazy& e : macros.lazy)
                 if (e.src == MacroTable::text_src) user_macros.insert(e.sym);
         in = reading(u.root), i = 0, cur_file = u.root;
+        if (EditInput* e = lx.edit; e && !trial && e->unit == unit_at) {
+            // Scan the real source for library selection, but stop preprocessing
+            // at the end of its includes. Each request supplies a new tail.
+            e->line = program_files->unit_lines.back() + u.main_line - first_line_of(u.root) + e->prefix_lines;
+            usize k = 0;
+            while (k + 1 < in.size() && in[k].line < e->line) ++k;
+            // Account for language features that the parser must set up
+            // before it sees the first declaration, even in a one-file check.
+            for (usize j = k; j < in.size(); ++j) {
+                if (in[j].kind != Tok::Ident) continue;
+                u32 s = in[j].sym;
+                e->exceptions |= s == S_throw || s == S_try || exc_library_word(s);
+                if (s == static_name("co_await") || s == static_name("co_return") || s == static_name("co_yield"))
+                    ++e->coro_words;
+            }
+            e->room = 8192 + 2 * (in.size() - k);
+            Vec<Token> prefix(in.p, in.p + k);
+            prefix.push_back(in[in.size() - 1]);
+            own = std::move(prefix);
+            in = TokenSpan(own);
+        }
         if (u.target != cur_target) {
             restore(target_saved);
             cur_target = u.target;
@@ -4976,6 +5006,16 @@ struct Preprocessor {
     }
     void end_unit() {
         if (!open_ifs.empty()) end_of_input_in_group(open_ifs.back());
+        if (EditInput* e = lx.edit; e && !trial && e->unit == unit_at) {
+            if (!poisoned.empty()) EditInput::restart("poisoned identifiers");
+            e->macros = std::make_shared<MacroTable>(macros);
+            e->counter = next_counter;
+            // Preserve every token position, including lazy declarations the
+            // parser appends after the user program while reading the prefix.
+            Token hole{};
+            hole.kind = Tok::Semi, hole.line = e->line, hole.col = 1;
+            dst->resize(dst->size() + e->room, hole);
+        }
         restore(unit_saved);
         next_counter = 0, pushed_macros.clear(), user_macros.clear(), poisoned.clear();
     }

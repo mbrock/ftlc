@@ -54,6 +54,27 @@ clang++ "${flags[@]}" -O1 -Ibuild/_deps/mp-units-src/src/{core,systems,utility}/
 diff -u "$out/upstream.txt" "$out/native.txt"
 ```
 
+## Keep an edit session open
+
+From the Moppe checkout, pick the C++ file you are changing:
+
+```bash
+python3 "$EXAMPLE/dev.py" build --edit moppe/game/game_step.cc -j8
+```
+
+The terminal checks the file on save. Type `build` to relink the game, `check` to repeat a check, or `quit` to release the checkpoints. A check sees the file and its own headers; only a build checks the whole program and refreshes generated inputs. The first check and first build each pay for parsing once. The build keeps several GB resident. The driver defaults to `-O0` in edit mode; pass `-O3` for an optimized game. Put `--tests` or `--world` before `--edit` to work on those targets. The file must belong to that target and cannot be one of the six files patched during preparation.
+
+For scripts, pipe one command per line. The reported build total includes Ninja, FTLC, and the system link. `--time=json` reports compiler phases in a worker after the fork, excluding checkpoint creation and dependency validation.
+
+```bash
+printf 'check\ncheck\nbuild\nbuild\nquit\n' | \
+  python3 "$EXAMPLE/dev.py" build --edit moppe/game/game_step.cc -j8 --time=json
+```
+
+FTLC's Linux `--edit` reads the last C++ input again on each request. It holds the parsed prefix just after that file's includes, including the active macros, and forks a private worker for each replacement. A failed compile leaves the parent intact. The driver moves that file to the end, so compare with a clean compile in the same order. Other inputs, the include prologue, new library requirements, directives the worker cannot resolve, or an edit that outgrows the reserved space can invalidate the checkpoint. The driver falls back to an ordinary compile. Use a new session to change focus or flags. Sessions do not use the on-disk build cache.
+
+For a direct client, pass `--edit` with `-fsyntax-only` for checks or `--native-object` for builds. Wait for `ready`, send `check` or `build` followed by a newline, and read `result N` on stdout. Diagnostics use stderr. Status 3 (also possible before `ready`) means retry without `--edit`. `quit` or EOF closes the session.
+
 ## Prepare the older patched-library build
 
 Use a separate work directory. Install CMake, Ninja, Clang 21, a system C compiler, SDL3 and Vulkan development libraries, Linux headers and a Vulkan driver. Moppe uses Nix to build its pinned `luv-shaderc` at configure time. The header directory below exposes just the third-party headers to FTLC, leaving its own C and C++ libraries in place.

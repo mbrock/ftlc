@@ -135,6 +135,8 @@ done
 )
 
 example=$(dirname "$(realpath "$0")")
+python3 "$example/check_edit.py" "$tmp" 2>"$tmp/edit.log" || { cat "$tmp/edit.log" >&2; exit 1; }
+grep -q 'edit.cpp:10:.*error:.*missing' "$tmp/edit.log"
 cat > "$tmp/native.cpp" <<'EOF'
 #include <mp-units/framework.h>
 using namespace mp_units;

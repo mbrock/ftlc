@@ -592,12 +592,21 @@ void write_object(const char* path, LinkImage& img, IR::Module& m) {
     u64 tls_align = 1;
     u64 ro_align = 16, relro_align = 16, data_align = 16, bss_align = 16, bss_size = 0;
 
-    UnorderedMap<StringView, u64> pooled;
-    for (usize i = 0; i < m.strings.size(); ++i) {
-        if (!str_live[i]) continue;
-        auto [it, fresh] = pooled.emplace(StringView(m.strings[i]), u64(ro.size()));
-        str_off[i] = it->second;
-        if (!fresh) continue;
+    // String IDs reflect lexing order, which can differ when the last
+    // C++ input is read after the C inputs in an edit session. Pool in
+    // content order so this doesn't affect the object or its relocations.
+    Vec<u32> literals;
+    for (u32 i = 0; i < m.strings.size(); ++i)
+        if (str_live[i]) literals.push_back(i);
+    sort(literals, [&](u32 i, u32 j) { return m.strings[i] < m.strings[j]; });
+    u32 previous = ~0u;
+    for (u32 i : literals) {
+        if (previous != ~0u && m.strings[i] == m.strings[previous]) {
+            str_off[i] = str_off[previous];
+            continue;
+        }
+        str_off[i] = ro.size();
+        previous = i;
         ro.insert(ro.end(), m.strings[i].begin(), m.strings[i].end());
         ro.push_back(0);
     }
