@@ -102,6 +102,30 @@ for opt in -O0 -O3; do
     FTLC_TEST_ENV=present "$tmp/game"
 done
 
+example=$(dirname "$(realpath "$0")")
+cat > "$tmp/native.cpp" <<'EOF'
+#include <mp-units/framework.h>
+using namespace mp_units;
+using namespace mp_units::si::unit_symbols;
+QUANTITY_SPEC(slope, dimensionless, subkind);
+QUANTITY_SPEC(chance, dimensionless, subkind);
+template<class A, class B> concept Adds = requires(A a, B b) { a+b; };
+static_assert(!Adds<quantity<slope[one]>, quantity<chance[one]>>);
+static_assert(!Adds<quantity<m>, quantity<s>>);
+static_assert((1*km + 1*m).numerical_value_in(m) == 1001);
+static_assert(pow<1,2>(m) * pow<1,2>(m) == m);
+static_assert((m/s)*(s/m) == one);
+static_assert(__builtin_ftl_dimension(0, 1LL<<54, -1) == 63LL<<54);
+static_assert(__builtin_ftl_dimension(31, 63, 1) == 30);
+EOF
+"$FTLC" -std=c++23 -fsyntax-only -I"$example/include" "$tmp/native.cpp"
+echo 'constexpr auto invalid = __builtin_ftl_dimension(31, 1, 1);' > "$tmp/overflow.cpp"
+if "$FTLC" -std=c++23 -fsyntax-only "$tmp/overflow.cpp" 2>"$tmp/err"; then
+    echo 'overflow in one dimension must not carry into the next' >&2
+    exit 1
+fi
+grep -q 'dimension exponent out of range' "$tmp/err"
+
 if [[ -n ${UNITS:-} ]]; then
     cat > "$tmp/algebra.cpp" <<'EOF'
 #include <mp-units/systems/isq/space_and_time.h>

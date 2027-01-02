@@ -19,7 +19,40 @@ ftlc -std=c++23 -O3 -Isrc -Ibuild/gen src/unity.cpp -o "$FTLC"
 bash "$EXAMPLE/check.sh"
 ```
 
-## Prepare the game
+## Use the native units replacement
+
+Run `dev.py` in a **clean** Moppe checkout (tested at `4a2eaa707e970176db0edac38015bb57ed06e87a`) with the usual Linux dependencies, CMake and Ninja. This is a separate path from `build.sh` below. Do not patch Moppe or install a modified mp-units. `HEADERS` is a directory containing links to just the SDL3, Vulkan and Linux header directories, as shown below. Leave `UNITS` unset. The driver expands the Ninja graph and applies the six unrelated FTLC language workarounds to private copies under `build/ftlc-linux`. It builds the offline game without the optional login service.
+
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+unset UNITS
+python3 "$EXAMPLE/dev.py" build -j8 --time=json
+build/ftlc-linux/moppe-ftlc
+python3 "$EXAMPLE/dev.py" build --tests -j8
+build/ftlc-linux/moppe-tests-ftlc
+python3 "$EXAMPLE/dev.py" build --world -j8
+set -o pipefail
+script -qec 'build/ftlc-linux/moppe-world-ftlc 257 play 123 2>build/ftlc-linux/world.log' /dev/null \
+  | tr -d '\r' | diff -u tests/terrain/world-fingerprint-257.txt -
+```
+
+The pseudo-terminal keeps the last lines of stdout visible with the native-object runtime. For a timing control, set `UNITS` to the **patched** checkout prepared below, run the same `dev.py` command with `FTLC_NOCACHE=1` and compare the `compile` and `parse` times with `UNITS` unset. Use the same compiler, flags and source tree. `compile` excludes Ninja and the system link.
+
+`include/mp-units/` forwards the game's existing includes to `ftl/units.h`. The compiler combines ten signed six-bit exponents in a checked constant expression. Half steps represent hydraulic square roots. A quantity holds just its representation. C++ types carry scale, named kinds, axes and origins; the game keeps its own `QUANTITY_SPEC` registry. No plugin, type erasure, generated game header or runtime unit table is needed.
+
+This replaces the library for **Moppe**, not arbitrary mp-units projects. It covers the units, dimensions, motion equations, vector protocols, formatting and casts used here. It does not implement the full ISQ, arbitrary fractional exponents, rounding policies, external quantity adapters or general origin conversions. Compiler-private spellings of anonymous specs can differ, so use separate development caches. Continue to check new quantity code with upstream mp-units. To compare conversion rules, result types, point arithmetic and floating-point rounding with the unmodified version fetched by CMake:
+
+```bash
+out=build/ftlc-linux
+flags=(-std=c++23 -DNDEBUG -ffp-contract=off -I.)
+clang++ "${flags[@]}" -O1 -Ibuild/_deps/mp-units-src/src/{core,systems,utility}/include \
+    "$EXAMPLE/compat.cc" -o "$out/upstream"
+"$FTLC" "${flags[@]}" -O3 -I"$EXAMPLE/include" "$EXAMPLE/compat.cc" -o "$out/native"
+"$out/upstream" > "$out/upstream.txt" && "$out/native" > "$out/native.txt"
+diff -u "$out/upstream.txt" "$out/native.txt"
+```
+
+## Prepare the older patched-library build
 
 Use a separate work directory. Install CMake, Ninja, Clang 21, a system C compiler, SDL3 and Vulkan development libraries, Linux headers and a Vulkan driver. Moppe uses Nix to build its pinned `luv-shaderc` at configure time. The header directory below exposes just the third-party headers to FTLC, leaving its own C and C++ libraries in place.
 

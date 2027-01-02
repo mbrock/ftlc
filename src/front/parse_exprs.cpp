@@ -4946,6 +4946,24 @@ Expr* Parser::primary_full() {
             fatal(loc, "__ftl_alt<%lld> of a non-variant", static_cast<long long>(idx));
         return variant_field(x, int(idx));
     }
+    if (cxx() && name == "__builtin_ftl_dimension" && peek(1).kind == Tok::LParen) {
+        next();
+        auto a = parse_args();
+        if (a.size() != 3) fatal(loc, "expected two dimensions and a product or quotient sign");
+        if (in_pattern_) return dependent_value_ref(loc);
+        i64 left = const_int(a[0]), right = const_int(a[1]), sign = const_int(a[2]);
+        if (left < 0 || right < 0 || (left | right) >> 60 || (sign != 1 && sign != -1))
+            fatal(loc, "invalid dimension encoding or sign");
+        // Ten signed six-bit powers. Carries must never leak into the next axis.
+        i64 result = 0;
+        for (int shift = 0; shift < 60; shift += 6) {
+            auto lane = [shift](i64 d) { return (((d >> shift) & 63) ^ 32) - 32; };
+            i64 power = lane(left) + sign * lane(right);
+            if (power < -32 || power > 31) fatal(loc, "dimension exponent out of range");
+            result |= (power & 63) << shift;
+        }
+        return int_lit(result, llong_type, loc);
+    }
     if (cxx() && name == "__builtin_ftl_user_class" && peek(1).kind == Tok::LParen) {
         next();
         auto a = unevaluated_args();
