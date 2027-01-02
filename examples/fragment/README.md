@@ -34,16 +34,19 @@ either module. With only one flag `-o` names the exact output file.
   `float`, `float2`, `float3` or `float4` parameter reads a vertex attribute
   starting at location zero. `attributes.cc` shows a mesh input layout.
 * Return a `float4` clip position, or a record with that position first.
-  Subsequent fields become smooth varyings. Fragment parameters must match
-  their order and widths. A fragment can take `FragCoord` and return a
-  `float4` or a record with one field per color attachment (`scene_copy.cc`).
+  Subsequent fields become smooth varyings unless wrapped in `Flat<T>`.
+  The fragment matches their order, widths and interpolation. It may omit
+  trailing varyings. Read `FragCoord`, `FrontFacing` and `Flat<T>` via
+  `.value`. Return a `float4` or one field per attachment (`scene_copy.cc`).
+  A depth-only fragment can return `void` and call `gpu_discard_if` to
+  cut holes in a shadow (`cutout.cc`).
 * `Texture2D<N>`, `Depth2D<N>` and `Sampler<N>` are resources at binding
   `N` in set zero. Use explicit levels outside fragments. NHAL's first
   texture and sampler use 16 and 48.
 * `Uniform<Frame, N>` checks the C++ offsets of contiguous `float4` and
   column-major `float4x4` members. Read `frame.value.projection` as in
   `uniforms.cc`. `Storage<T, N>` is a read-only runtime array of `unsigned`,
-  `float`, `float2` or `float4`. `packed.cc` pulls vertices from raw words.
+  `uint4`, `float`, `float2` or `float4`. `packed.cc` pulls vertices from raw words.
 
 `gpu.hh` declares the C++ overloads. FTLC emits SPIR-V vector instructions
 directly from the checked tree. Use `xyzw` or `rgba` component names,
@@ -66,8 +69,10 @@ python3 examples/fragment/check.py
 ```
 
 Unlike the [wave kernel](../waves/README.md), this entry needs no device
-addresses or host runtime. `Invocation<64>` specifies a 64 × 1 × 1 workgroup.
-It supplies global `x`, `y`, `z` and the local linear index `local`.
+addresses or host runtime. `Invocation<X, Y, Z>` sets the workgroup size,
+with Y and Z defaulting to one. `Invocation<8, 8>` and `Invocation<64>`
+both launch 64 lanes. The tag supplies global `x`, `y`, `z` and the local
+linear index `local`. Check the target device's per-axis and total limits.
 `RWStorage<T, N>` permits reads and writes, and `gpu_atomic_add` on unsigned
 elements returns the old value (device scope, relaxed ordering). A
 `Shared<T, Count>` parameter allocates a workgroup array, not a binding.

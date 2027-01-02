@@ -32,7 +32,7 @@ struct Module {
     UnorderedSet<Func*> active;
     u32 glsl = 0, xy = 0, xyz = 0, rgba = 0, image = 0, sampler = 0, sampled = 0;
     u32 texel_xy = 0, depth = 0, sampled_depth = 0, mip_zero = 0;
-    u32 mat4 = 0;
+    u32 mat4 = 0, uint4 = 0;
     UnorderedMap<Var*, u32> uniforms;
     UnorderedMap<u32, u32> uniform_pointers;
     UnorderedMap<u32, Words> bindings;
@@ -40,7 +40,7 @@ struct Module {
     Var* invocation = nullptr;
     u32 global_id = 0, local_index = 0;
     StructDef* output_record = nullptr;
-    StructDef* frag_coord = nullptr;
+    UnorderedMap<StructDef*, u32> wrappers;
     u32 output_type = 0;
     Words varyings;
     Var* result_slot = nullptr;
@@ -53,11 +53,26 @@ struct Module {
         return ty == fp ? 1 : ty == xy ? 2 : ty == xyz ? 3 : ty == rgba ? 4 : 0;
     }
 
+    // Interface tags disappear after decorating the stage variable. Inside
+    // the shader the only field is the value itself, including scalar tags.
+    bool flat(Type* t) {
+        if (!t->is_struct() || !t->sd || !t->sd->tmpl || interner().name(t->sd->tmpl->name) != "Flat") return false;
+        auto* sd = t->sd;
+        if (sd->is_union || !sd->bases.empty() || sd->polymorphic || sd->bindings.size() != 1
+            || sd->fields.size() != 1 || interner().name(sd->fields[0].name) != "value"
+            || !sd->bindings[0].second.ty || sd->fields[0].ty != sd->bindings[0].second.ty)
+            fatal("GPU: expected Flat<T> with one value field");
+        u32 ty = type(sd->fields[0].ty);
+        if (!lanes(ty)) fatal("GPU: flat varying must be a float or float vector");
+        wrappers[sd] = ty;
+        return true;
+    }
+
     u32 graphics_type(Type* t) {
         if (t->kind != T::Struct || !t->sd) return 0;
         auto* sd = t->sd;
         if (sd == output_record) return output_type;
-        if (sd == frag_coord) return rgba;
+        if (auto it = wrappers.find(sd); it != wrappers.end()) return it->second;
         if (sd->is_union || !sd->bases.empty() || sd->polymorphic) return 0;
         if (sd->tmpl && sd->fields.empty() && sd->bindings.size() == 1 && !sd->bindings[0].second.ty) {
             StringView name = interner().name(sd->tmpl->name);
@@ -66,6 +81,14 @@ struct Module {
             if (name == "Sampler") return sampler;
         }
         StringView name = interner().name(sd->name);
+        if (name == "uint4") {
+            if (t->size != 16 || sd->fields.size() != 4 || sd->packed_layout) return 0;
+            for (u32 i = 0; i < 4; ++i) {
+                const auto& f = sd->fields[i];
+                if (f.ty->kind != T::UInt || f.offset != i * 4 || f.bit_width || f.in_union) return 0;
+            }
+            return uint4;
+        }
         if (name == "float4x4") {
             if (!mat4 || t->size != 64 || sd->packed_layout || sd->fields.size() != 4) return 0;
             for (u32 i = 0; i < 4; ++i) {
@@ -158,8 +181,8 @@ struct Module {
     u32 storage_buffer(Type* element, u32 binding, bool writable, bool shared) {
         u32 ty = type(element);
         // The C++ float3 stride is 12, not the 16 required for a std430 array.
-        if ((ty != ui && ty != fp && ty != xy && ty != rgba) || element->size != (ty == ui ? 4 : lanes(ty) * 4)
-            || (element->sd && element->sd->packed_layout))
+        u32 stride = ty == ui || ty == fp ? 4 : ty == xy ? 8 : ty == rgba || ty == uint4 ? 16 : 0;
+        if (!stride || element->size != stride || (element->sd && element->sd->packed_layout))
             fatal("GPU: unsupported storage element layout {}", str(element));
         u32 array = next++, record = next++, ptr = next++, var = next++, item = next++;
         if (shared) {
@@ -264,7 +287,18 @@ struct Module {
         StringView name = interner().name(e->fn->inst_of ? e->fn->inst_of->name : e->fn->name);
         const auto& a = e->cargs();
         u32 ret = e->fn->ty->base->kind == T::Void ? 0 : type(e->fn->ty->base);
-        usize first = lanes(ret) > 1 || ret == mat4 ? 1 : 0; // hidden C++ result slot
+        usize first = lanes(ret) > 1 || ret == mat4 || ret == uint4 ? 1 : 0; // hidden C++ result slot
+        if (name == "gpu_discard_if") {
+            if (stage != ExecutionModelFragment || ret || a.size() != 1 || a[0]->ty->kind != T::Bool)
+                fatal(e->loc, "GPU: gpu_discard_if needs a fragment condition");
+            u32 test = value(a[0]), kill = next++, end = next++;
+            put(code, OpSelectionMerge, {end, 0});
+            put(code, OpBranchConditional, {test, kill, end});
+            label(kill);
+            put(code, OpKill, {});
+            label(end);
+            return 0;
+        }
         if (name == "gpu_barrier" && stage == ExecutionModelGLCompute && !ret && a.empty()) {
             u32 scope = constant(ui, ScopeWorkgroup);
             put(code, OpControlBarrier, {scope, scope, constant(ui, MemorySemanticsAcquireReleaseMask | MemorySemanticsWorkgroupMemoryMask)});
@@ -424,7 +458,7 @@ struct Module {
             return;
         }
         u32 ty = type(var->ty);
-        if (!lanes(ty) && ty != ui && ty != boolean)
+        if (!lanes(ty) && ty != ui && ty != uint4 && ty != boolean)
             fatal(var->loc, "GPU: expected a mutable scalar or vector");
         u32& ptr = function_pointers[ty];
         if (!ptr) put(types, OpTypePointer, {ptr = next++, StorageClassFunction, ty});
@@ -510,7 +544,8 @@ struct Module {
             case E::InitList: {
                 const auto& args = e->cargs();
                 u32 ty = graphics_type(e->ty);
-                if (!glsl || !ty || (ty != output_type && ty != mat4 && lanes(ty) < 2))
+                if (glsl && ty && wrappers.contains(e->ty->sd) && args.size() == 1) return value(args[0]);
+                if (!glsl || !ty || (ty != output_type && ty != mat4 && ty != uint4 && lanes(ty) < 2))
                     fatal(e->loc, "GPU: expected a vector or shader result");
                 Words parts;
                 for (auto* arg : args) {
@@ -518,7 +553,7 @@ struct Module {
                     if (arg->kind == E::InitList && arg->ty->kind == T::Void) continue;
                     parts.push_back(value(arg));
                 }
-                if (parts.size() != (ty == output_type || ty == mat4 ? e->ty->sd->fields.size() : lanes(ty)))
+                if (parts.size() != (ty == output_type || ty == mat4 || ty == uint4 ? e->ty->sd->fields.size() : lanes(ty)))
                     fatal(e->loc, "GPU: initialize every component of the vector or shader result");
                 put(code, OpCompositeConstruct, {ty, id}, parts);
                 return id;
@@ -539,7 +574,7 @@ struct Module {
                 if (glsl) {
                     if (e->kind == E::Deref && e->a->kind == E::Var && (graphics_type(e->ty) || storage_element(e->ty)))
                         return value(e->a);
-                    if (e->kind == E::Member && frag_coord && e->a->ty->sd == frag_coord) return value(e->a);
+                    if (e->kind == E::Member && wrappers.contains(e->a->ty->sd)) return value(e->a);
                     if (e->kind != E::Member) fatal(e->loc, "GPU: unsupported dereference");
                     Expr* root = e->a->kind == E::Deref ? e->a->a : e->a;
                     if (invocation && root->kind == E::Var && root->var == invocation) {
@@ -550,6 +585,7 @@ struct Module {
                     if (load_uniform_field(e, id)) return id;
                     u32 parent = graphics_type(e->a->ty);
                     if (parent == mat4) put(code, OpCompositeExtract, {rgba, id, value(e->a), u32(e->ival / 16)});
+                    else if (parent == uint4) put(code, OpCompositeExtract, {ui, id, value(e->a), u32(e->ival / 4)});
                     else if (lanes(parent) > 1) put(code, OpCompositeExtract, {fp, id, value(e->a), u32(e->ival / 4)});
                     else fatal(e->loc, "GPU: expected vector component, matrix column or uniform field");
                     return id;
@@ -740,7 +776,8 @@ struct Module {
                 Expr* e = s->expr;
                 if (glsl) {
                     if (e->kind == E::Cast && e->ty->kind == T::Void) e = e->a;
-                    if (e->kind == E::Call && e->fn && !e->fn->body && stage == ExecutionModelGLCompute) {
+                    if (e->kind == E::Call && e->fn && !e->fn->body
+                        && (stage == ExecutionModelGLCompute || interner().name(e->fn->name) == "gpu_discard_if")) {
                         intrinsic(e, next++);
                         return 0;
                     }
@@ -769,7 +806,7 @@ struct Module {
     Words graphics(Func* entry, StringView name, ExecutionModel model) {
         stage = model;
         bool vertex = stage == ExecutionModelVertex, kernel = stage == ExecutionModelGLCompute;
-        u32 width = 0;
+        u32 group[3] = {};
         Words out{MagicNumber, 0x00010000, 0, 0, 0};
         put(out, OpCapability, {CapabilityShader});
         glsl = next++;
@@ -784,6 +821,7 @@ struct Module {
         put(types, OpTypeVector, {xy = next++, fp, 2});
         put(types, OpTypeVector, {xyz = next++, fp, 3});
         put(types, OpTypeVector, {rgba = next++, fp, 4});
+        put(types, OpTypeVector, {uint4 = next++, ui, 4});
         put(types, OpTypeVector, {texel_xy = next++, ui, 2});
         put(types, OpTypeMatrix, {mat4 = next++, rgba, 4});
         put(types, OpTypeImage, {image = next++, fp, Dim2D, 0, 0, 0, 1, ImageFormatUnknown});
@@ -792,11 +830,12 @@ struct Module {
         put(types, OpTypeSampledImage, {sampled = next++, image});
         put(types, OpTypeSampledImage, {sampled_depth = next++, depth});
         Type* ret = entry->ty->base;
-        if (kernel) {
-            if (ret->kind != T::Void) fatal(entry->loc, "GPU: compute must return void");
-        } else if (entry->params.empty() || !entry->params[0]->ty->is_ptr() || ret->kind != T::Struct || !ret->sd)
-            fatal(entry->loc, "GPU: expected a float4 or shader output record");
-        else result_slot = entry->params[0];
+        if (kernel && ret->kind != T::Void) fatal(entry->loc, "GPU: compute must return void");
+        if (vertex || ret->kind != T::Void) {
+            if (entry->params.empty() || !entry->params[0]->ty->is_ptr() || ret->kind != T::Struct || !ret->sd)
+                fatal(entry->loc, "GPU: expected a float4 or shader output record");
+            result_slot = entry->params[0];
+        }
         auto global = [&](u32 ty, u32 storage, u32 decoration, u32 location) {
             u32 ptr = next++, id = next++;
             put(types, OpTypePointer, {ptr, storage, ty});
@@ -810,7 +849,7 @@ struct Module {
         Words outputs, members;
         u32 result_type = graphics_type(ret);
         if (result_type == rgba) members.push_back(rgba);
-        else if (!kernel) {
+        else if (result_slot) {
             auto* sd = ret->sd;
             if (result_type || sd->is_union || !sd->bases.empty() || sd->polymorphic || sd->fields.empty()
                 || interner().name(sd->name) == "FragCoord")
@@ -818,6 +857,7 @@ struct Module {
             if (vertex && graphics_type(sd->fields[0].ty) != rgba)
                 fatal(entry->loc, "GPU: expected float4 or a vertex record starting with float4 position");
             for (const auto& field : sd->fields) {
+                if (flat(field.ty) && (!vertex || members.empty())) fatal(entry->loc, "GPU: Flat is only for varyings");
                 u32 ty = type(field.ty);
                 if (!lanes(ty) || field.bit_width || field.in_union)
                     fatal(entry->loc, "GPU: expected floating-point output field");
@@ -830,7 +870,11 @@ struct Module {
         u32 first = vertex ? 1 : 0;
         for (u32 i = first; i < members.size(); ++i) {
             outputs.push_back(global(members[i], StorageClassOutput, DecorationLocation, i - first));
-            if (vertex) varyings.push_back(lanes(members[i]));
+            if (vertex) {
+                bool constant = wrappers.contains(ret->sd->fields[i].ty->sd);
+                if (constant) put(annotations, OpDecorate, {outputs.back(), DecorationFlat});
+                varyings.push_back(lanes(members[i]) | (constant ? 8 : 0));
+            }
         }
         put(code, OpFunction, {v, fn, 0, sig});
         label(next++);
@@ -846,13 +890,20 @@ struct Module {
             Type* t = p->ty->kind == T::Ref ? p->ty->base : p->ty;
             if (kernel && t->is_struct() && t->sd && t->sd->tmpl && interner().name(t->sd->tmpl->name) == "Invocation") {
                 auto* sd = t->sd;
-                if (invocation || !p->ty->copy_in || sd->bindings.size() != 1 || sd->bindings[0].second.ty
+                if (invocation || !p->ty->copy_in || sd->bindings.size() != 3
                     || sd->fields.size() != 4 || t->size != 16)
-                    fatal(entry->loc, "GPU: expected one Invocation<Width> by value");
+                    fatal(entry->loc, "GPU: expected one Invocation<X, Y, Z> by value");
                 for (u32 i = 0; i < 4; ++i) if (sd->fields[i].ty->kind != T::UInt || sd->fields[i].offset != i * 4)
                     fatal(entry->loc, "GPU: invalid invocation layout");
                 invocation = p;
-                width = u32(sd->bindings[0].second.value);
+                u32 capacity = 1024;
+                for (u32 i = 0; i < 3; ++i) {
+                    const auto& dim = sd->bindings[i].second;
+                    if (dim.ty || dim.value <= 0 || dim.value > capacity)
+                        fatal(entry->loc, "GPU: workgroup needs positive dimensions and at most 1024 lanes");
+                    group[i] = u32(dim.value);
+                    capacity /= group[i];
+                }
                 u32 vec = next++;
                 put(types, OpTypeVector, {vec, ui, 3});
                 put(code, OpLoad, {vec, global_id = next++, global(vec, StorageClassInput, DecorationBuiltIn, BuiltInGlobalInvocationId)});
@@ -881,24 +932,26 @@ struct Module {
                 uniforms[p] = var;
                 continue;
             }
-            bool pixel = t->kind == T::Struct && t->sd && interner().name(t->sd->name) == "FragCoord";
-            u32 ty = pixel ? rgba : type(t), var;
+            bool pixel = t->is_struct() && t->sd && interner().name(t->sd->name) == "FragCoord";
+            bool facing = t->is_struct() && t->sd && interner().name(t->sd->name) == "FrontFacing";
+            bool constant = flat(t);
+            if (constant && stage != ExecutionModelFragment) fatal(entry->loc, "GPU: Flat is only for varyings");
+            u32 ty = pixel ? rgba : facing ? boolean : type(t), var;
             if (vertex && p->ty->kind == T::UInt && indices < 2) {
                 u32 builtin = indices++ ? BuiltInInstanceIndex : BuiltInVertexIndex;
                 var = global(ui, StorageClassInput, DecorationBuiltIn, builtin);
-            } else if (pixel) {
-                // The C++ wrapper distinguishes this built-in from a float4
-                // varying; its only field is the SPIR-V input itself.
+            } else if (pixel || facing) {
                 auto* sd = t->sd;
-                if (stage != ExecutionModelFragment || frag_coord || sd->is_union || !sd->bases.empty() || sd->polymorphic
+                if (stage != ExecutionModelFragment || wrappers.contains(sd) || sd->is_union || !sd->bases.empty() || sd->polymorphic
                     || sd->fields.size() != 1 || interner().name(sd->fields[0].name) != "value"
-                    || graphics_type(sd->fields[0].ty) != rgba)
-                    fatal(entry->loc, "GPU: expected one FragCoord { float4 value; } fragment input");
-                frag_coord = sd;
-                var = global(rgba, StorageClassInput, DecorationBuiltIn, BuiltInFragCoord);
+                    || type(sd->fields[0].ty) != ty)
+                    fatal(entry->loc, "GPU: bad or duplicate fragment built-in {}", str(t));
+                wrappers[sd] = ty;
+                var = global(ty, StorageClassInput, DecorationBuiltIn, pixel ? BuiltInFragCoord : BuiltInFrontFacing);
             } else if (!kernel && lanes(ty)) {
                 var = global(ty, StorageClassInput, DecorationLocation, location++);
-                if (!vertex) varyings.push_back(lanes(ty));
+                if (constant) put(annotations, OpDecorate, {var, DecorationFlat});
+                if (!vertex) varyings.push_back(lanes(ty) | (constant ? 8 : 0));
             } else if (ty == image || ty == depth || ty == sampler) {
                 u32 slot = binding(t->sd->bindings[0].second.value);
                 bindings[slot] = {StorageClassUniformConstant, ty};
@@ -919,12 +972,12 @@ struct Module {
         put(out, OpMemoryModel, {AddressingModelLogical, MemoryModelGLSL450});
         put(out, OpEntryPoint, {u32(stage), fn}, interface);
         if (kernel) {
-            if (!width || width > 1024) fatal(entry->loc, "GPU: compute needs Invocation<1..1024>");
-            put(out, OpExecutionMode, {fn, ExecutionModeLocalSize, width, 1, 1});
+            if (!invocation) fatal(entry->loc, "GPU: compute needs Invocation<X, Y, Z>");
+            put(out, OpExecutionMode, {fn, ExecutionModeLocalSize, group[0], group[1], group[2]});
         } else if (!vertex) put(out, OpExecutionMode, {fn, ExecutionModeOriginUpperLeft});
         active.insert(entry);
         u32 result = statement(entry->body);
-        if (!kernel && !result) fatal(entry->loc, "GPU: missing shader result");
+        if (result_slot && !result) fatal(entry->loc, "GPU: missing shader result");
         code.insert(code.begin() + entry_start, variables.begin(), variables.end());
         for (u32 i = 0; i < outputs.size(); ++i) {
             u32 part = result;
@@ -1012,7 +1065,9 @@ void graphics(const Vec<Func*>& functions, const Options& opt) {
     if (!opt.fragment.empty()) frag = fs.graphics(find_entry(functions, opt.fragment), opt.fragment, ExecutionModelFragment);
     if (vert.empty() || frag.empty()) write_module(opt.output, vert.empty() ? frag : vert);
     else {
-        if (vs.varyings != fs.varyings) fatal("GPU: vertex outputs and fragment inputs must match by location and width");
+        // A shared vertex stage may export trailing values an overlay ignores.
+        if (fs.varyings.size() > vs.varyings.size() || !std::equal(fs.varyings.begin(), fs.varyings.end(), vs.varyings.begin()))
+            fatal("GPU: vertex outputs and fragment inputs must match by location, width and interpolation");
         for (const auto& [slot, layout] : vs.bindings) {
             auto it = fs.bindings.find(slot);
             if (it != fs.bindings.end() && it->second != layout)

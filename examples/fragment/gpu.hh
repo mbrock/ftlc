@@ -10,7 +10,10 @@ struct float4 {
     union { float x, r; }; union { float y, g; };
     union { float z, b; }; union { float w, a; };
 };
+struct uint4 { unsigned x, y, z, w; };
 struct FragCoord { float4 value; };
+struct FrontFacing { bool value; };
+template<class T> struct Flat { T value; };
 struct float4x4 { float4 c0, c1, c2, c3; }; // columns
 float4 operator*(const float4x4&, const float4&);
 float4x4 operator*(const float4x4&, const float4x4&);
@@ -34,6 +37,7 @@ float gpu_pow(float, float);
 float gpu_fwidth(float);
 float gpu_ddx(float);
 float gpu_ddy(float);
+void gpu_discard_if(bool);
 float gpu_floor(float);
 float gpu_min(float, float);
 float gpu_max(float, float);
@@ -99,15 +103,15 @@ float3 cross(const float3&, const float3&);
 float3 rgb(const float4&);
 float4 rgba(const float3&, float);
 
-// Read-only set-zero buffers of unsigned, float, float2 or float4.
+// Read-only set-zero buffers of unsigned, uint4, float, float2 or float4.
 template<class T, unsigned Binding> struct Storage {};
 template<class T, unsigned Binding>
 T gpu_load(Storage<T, Binding>, unsigned index);
 float gpu_as_float(unsigned);
 unsigned gpu_as_uint(float);
 
-// One-dimensional workgroups. x/y/z are global, local is the group index of a lane.
-template<unsigned Width> struct Invocation { unsigned x, y, z, local; };
+// x/y/z are global. local is the linear lane index within the workgroup.
+template<unsigned X, unsigned Y = 1, unsigned Z = 1> struct Invocation { unsigned x, y, z, local; };
 template<class T, unsigned Binding> struct RWStorage {};
 template<class T, unsigned Count> struct Shared {};
 template<class T, unsigned B> T gpu_load(RWStorage<T, B>, unsigned);
