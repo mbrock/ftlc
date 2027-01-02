@@ -82,6 +82,81 @@ diff from the last save. Skipping a save is fine. Undo resets slots to
 the original functions, even when no new function needs compiling. Work
 per update grows with the number of bodies still different from startup.
 
+## Edit a shared header
+
+Use `--live-header=path/to/tuning.hh` instead of `--live`. Pass the same
+C++ source files as before. The header must be included by the program.
+There is one editable input per session, but its consumers can live in
+different translation units. The [Moppe client](../moppe/session.py)
+selects this mode for `.hh`, `.hpp`, `.hxx` and `.h` files.
+
+Try the two-file example after building the compiler above:
+
+```bash
+python3 -B examples/live/dependencies.py 1000 21
+```
+
+The example calls `colour(7)` at compile time in 1,000 functions. Change
+`return x+4;` to `return x+2+2;` and FTLC evaluates the shared query
+once. Its answer is still 11, so no caller needs new code. Change it to
+`return x+5;` and the answer becomes 12. The test calls every function in
+the same running process after each edit. It also changes a constant that
+one function reads directly and another reads through two `constexpr`
+calls. Changing 6 to 11 changes the direct reader, while the second
+reader's `(1 + capacity) % 5` stays at 2.
+
+The graph records **what the caller used**. The evaluator identifies a
+scalar call by its definition, evaluation mode and up to four converted
+arguments. A failed constant-expression probe counts too. The driver
+maps each result to the functions that consumed it. It also tracks reads
+of folded namespace constants, the bytes of local literal images, and
+observations of source lines and columns. Runtime calls still use entry
+gates, so changing a callee alone does not require rebuilding its callers.
+
+There are three outcomes on a save:
+
+1. For a simple integer edit, a worker forks from the typed program. It
+   parses the changed expression, follows calls to affected queries and
+   repeats any recorded arithmetic in dependency order. If all the final
+   constants in a caller are unchanged, its original code still works.
+2. If the worker cannot account for every use, it asks the earlier
+   checkpoint to preprocess and parse the program again. This preserves
+   the macro environment of each translation unit. The driver compares
+   the observations against startup and still lowers only affected code.
+3. If a value escapes into a type, host storage or another context that
+   cannot be replaced safely, the compiler requests a restart. A syntax
+   error also leaves the previous revision running. Undo or fix the edit
+   to continue without restarting.
+
+The fast path deliberately accepts a narrow syntax: a direct decimal
+`constexpr int` initializer or a single-line return expression in an
+eligible scalar function. Replacement expressions can use integer
+literals, parameters, parentheses and `+ - * / %`. A macro, a new name
+or even a comment outside a retained span can send an edit through the
+full frontend. The extra checkpoint keeps the typed program resident.
+
+The benchmark reports two medians. **Compiler** covers the `update`
+request, including bundle generation on Apple Silicon. **Write to verified
+host reply** includes the write, compiler, Linux system link if needed,
+publication, loading and validation of every answer. It excludes file
+watching and rendering. The `reparse` control makes the same change as
+`changed` and adds a trailing comment to force a full frontend pass.
+
+To try a real header, use [Moppe's live branch](https://github.com/mbrock/moppe/tree/experiment/ftlc-live)
+with `FTLC_ROOT` set to this fork's checkout containing `build/ftlc`:
+
+```bash
+make ftlc FTLC_LIVE=moppe/game/basket.hh
+```
+
+Run the executable the watcher prints. Change `basket_holds_eggs` from
+6 to 9. The interaction prompt and `take_egg` in two different `.cc`
+files need new code. In five paired edits on x86-64 Linux the median
+time through linking was **95 ms** for the retained program and **8.10 s**
+with an extra comment forcing a reparse. Both paths lowered the same two
+functions. Undo lowered none. This measures a warm compiler and linker,
+not the time to render the next frame.
+
 ## Use a different host
 
 Include [host.hh](host.hh) once, in the translation unit that runs the
@@ -112,13 +187,13 @@ that edit or restart both processes. A syntax error needs only a new save.
 
 ## Scope and cost
 
-This is an opt-in development mode for ordinary, already linked C++
-function bodies at `-O0` without debug info. Keep the input list, headers,
-declarations, data layout, dispatch identities and exception behavior
-fixed. Avoid templates, deduced returns, constructors, lambdas, local
-statics and coroutines in editable bodies. New instantiations or a new
-global reference can require a fresh host. The checks are conservative,
-not a complete proof of C++ compatibility. Use a full build to ship.
+This is an opt-in development mode for C++ at `-O0` without debug info.
+Keep the input list, other files, declarations, data layout, dispatch
+identities and exception behavior fixed. Avoid templates, deduced returns,
+constructors, lambdas, local statics and coroutines in editable bodies.
+New instantiations or a new global reference can require a fresh host.
+The checks are conservative, not a complete proof of C++ compatibility.
+Use a full build to ship.
 
 In Moppe we changed the wisp lifetime in `game_step.cc` four ways: a
 literal, a conditional, a multi-line calculation and an environment

@@ -4016,12 +4016,14 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
             next(), next(), next();
             site_used_ = true;
             SrcLoc at = use_site(loc);
-            if (which == 1) return int_lit(at.col, int_type, loc);
             if (which == 3) return str_literal(func_name(), loc);
             if (which == 4) return str_literal(pretty_name(fn_), loc);
             String shown;
-            u32 line = presumed_line_file(at, &shown);
-            return which == 0 ? int_lit(line, int_type, loc) : str_literal(shown, loc);
+            u32 value = which == 1 ? at.col : presumed_line_file(at, &shown);
+            if (which == 2) return str_literal(shown, loc);
+            if (auto* edit = parse_setup.edit_bodies; edit && edit->first != SIZE_MAX)
+                edit->observations.push_back({fn_, nullptr, which == 1 ? EditBodies::Column : EditBodies::Line, value});
+            return int_lit(value, int_type, loc);
         }
     }
     if (cxx() && name == "__builtin_source_location" && peek(1).kind == Tok::LParen && peek(2).kind == Tok::RParen)

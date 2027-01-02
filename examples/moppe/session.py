@@ -59,12 +59,14 @@ def live(focus, compiler, flags, program, prepare, libs=()):
     # session. A second build can never steer a game that is already running.
     runtime = Path(__file__).resolve().parents[1]
     start = time.perf_counter()
-    sources = focused_sources(prepare, focus)
+    header = focus.suffix in ('.hh', '.hpp', '.hxx', '.h')
+    sources = prepare() if header else focused_sources(prepare, focus)
     with tempfile.TemporaryDirectory(dir=program.parent, prefix='.live-') as name:
         folder = Path(name)
         host = folder / 'host'
         helper = runtime / 'live/host.c'
-        args = [compiler, '--live', '--c-first', *flags, f'-I{runtime}', f'-DFTLC_LIVE_DIR="{folder}"']
+        mode = f'--live-header={focus}' if header else '--live'
+        args = [compiler, mode, '--c-first', *flags, f'-I{runtime}', f'-DFTLC_LIVE_DIR="{folder}"']
         if libs:
             args.append('--native-object')
             output = folder / 'host.o'
@@ -111,6 +113,8 @@ def live(focus, compiler, flags, program, prepare, libs=()):
                             update.rename(image)
                     if status:
                         print(f'update failed {time.perf_counter()-start:.3f}s; keeping previous code', flush=True)
+                        if status == 3:
+                            print('Undo the incompatible edit or restart the watcher and host.', flush=True)
                         continue
                     link = folder / 'next'
                     link.symlink_to(image.name)

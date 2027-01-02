@@ -21,6 +21,43 @@ struct EditBodies {
     bool reuse_exceptions = false;
     Vec<Token> tokens;
     Vec<Body> bodies;
+
+    // Only arithmetic, by-value calls have an identity independent of the
+    // evaluator's temporary storage. Keep the exact bits, including -0.0.
+    enum Site : u8 { Line, Column, ImageLo, ImageHi, Constant };
+    static constexpr u8 Failed = 0x80; // A negative constant-expression probe is also a dependency.
+    struct Observation {
+        Func* user;
+        Func* callee; // Null for an observation specific to a source site.
+        u8 mode;
+        i64 result;
+        i64 args[4] = {};
+        Expr* folded = nullptr;
+    };
+    UnorderedSet<Func*> pure;
+    UnorderedMap<Func*, Vec<Func*>> callers;
+    UnorderedMap<Var*, Func*> literals;
+    // Keep operand provenance only while constructing a typed checkpoint.
+    bool capture_folds = false;
+    UnorderedMap<Expr*, Expr*> folds;
+    struct FoldPlan {
+        Vec<Pair<Expr*, Expr*>> order;
+        Vec<Pair<Expr*, i64>> outputs;
+    };
+    static bool replay_folds(const Vec<FoldPlan>& slots, Vec<u8>& dirty);
+    struct Read { Func* user; Expr* value; };
+    struct Initializer { usize begin, end; Vec<Read> reads; };
+    UnorderedMap<Var*, Initializer> constants;
+    Vec<Observation> observations;
+    usize memo_hits = 0;
+    void folded_call(usize start, Expr* call, Expr* result) {
+        if (call->kind == ExprKind::Call && observations.size() == start + 1 && observations.back().callee == call->fn)
+            observations.back().folded = result;
+    }
+    bool scalar_body(Func* f, const Stmt* body);
+    bool scalar_expr(Func* f, const Expr* e);
+    static bool refold(StringView expression, SrcLoc at, Func* f, i64& value);
+    static bool evaluate(Vec<Observation>& calls);
 };
 
 struct ParseSetup {

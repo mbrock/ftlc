@@ -12,6 +12,7 @@ struct EditSession {
     Ftl::Backend::FuncCodeCache funcs;
     String pack;
     int pack_fd = -1;
+    int channel = -1;
 
     void finish() {
         using namespace Ftl;
@@ -58,15 +59,140 @@ struct EditSession {
         at->src.append(2049, '\n');
     }
 
+    void header(const String& path, const IncludePlan& plan, const Vec<Unit>& units, const Ftl::LexResult& lx) {
+        using namespace Ftl;
+        if (any_of(units, [&](const Unit& u) { return u.path == path; }))
+            EditInput::restart("select an included header, not a source input");
+        for (u32 f : plan.pushed) {
+            if (canonical_path(plan.paths[f]) != path) continue;
+            if (!plan.search_cxx[plan.search_of[f]]) EditInput::restart("header shared with C");
+            live.headers.insert(plan.paths[f]);
+        }
+        if (live.headers.empty()) EditInput::restart("live header was not included");
+        if (deps.uncacheable) EditInput::restart(deps.uncacheable);
+        // Compare the preprocessor's bytes with the physical edit buffer
+        // below. Recording the second read would compare the optional stat
+        // shortcut too, which appears once the file is a second old.
+        Track::recorder = nullptr;
+        // Directives can change layouts or other units without leaving any
+        // tokens at their own site. Freeze them, including the include guard.
+        const String& text = live.header_text = read_source(path.c_str());
+        if (text.contains("_Pragma") || text.contains("__pragma") || text.contains("__attribute__")
+            || text.contains("\\\n") || text.contains("\\\r\n") || text.contains("%:"))
+            EditInput::restart("pragma, attribute or splice in live header");
+        for (StringView rest(text); !rest.empty();) {
+            usize n = rest.find('\n');
+            StringView line = rest.substr(0, n);
+            if (line.contains('#')) {
+                if (line.contains("pragma") && !line.starts_with("#pragma once"))
+                    EditInput::restart("unsupported pragma in live header");
+                live.inputs.field(line);
+            }
+            if (n == StringView::npos) break;
+            rest.remove_prefix(n + 1);
+        }
+        Vec<Pair<String, String>> reads;
+        String digest = hash128(text).hex();
+        bool matched = false;
+        for (const auto& e : deps.entries) {
+            if (e.kind != Track::Read) continue;
+            String hash = e.value.substr(0, e.value.find('@'));
+            if (e.path != path && !live.headers.contains(e.path)) reads.emplace_back(e.path, std::move(hash));
+            else if (hash != digest) EditInput::restart("header changed while it was read");
+            else matched = true;
+        }
+        if (!matched) EditInput::restart("no recorded read for live header");
+        sort(reads);
+        for (const auto& [name, hash] : reads) live.inputs.field(name).field(hash);
+        // A macro argument can be duplicated, pasted or stringified, even
+        // when it looks like a standalone declaration on the next line.
+        // Keep normal header replay, but do not skip preprocessing here.
+        if (channel >= 0) {
+            for (SrcLoc at : lx.macro_at) {
+                const char* name;
+                u32 line;
+                if (diag_line_file(at.line, &name, &line) && live.headers.contains(name)) {
+                    live.header_text.clear();
+                    break;
+                }
+            }
+            live.source.capture_folds = !live.header_text.empty();
+        }
+    }
+
     void validate() {
         using namespace Ftl;
         for (const Track::Entry& e : deps.entries) {
             if (e.kind == Track::Read && e.path == file) continue;
+            if (!live.headers.empty() && (e.kind == Track::Read || e.kind == Track::Probe)
+                && (e.path == file || live.headers.contains(e.path))) continue;
             usize at = e.kind == Track::Read ? e.value.find('@') : String::npos;
             if (at != String::npos && Track::stat_sig(e.path.c_str(), false) == StringView(e.value).substr(at + 1))
                 continue;
             if (BuildCache::observe(e) != StringView(e.value).substr(0, at)) EditInput::restart(e.path.c_str());
         }
+    }
+
+    static int wait_worker(pid_t pid) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0)
+            if (errno != EINTR) Ftl::fatal("--edit: waitpid: {}", std::strerror(errno));
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 4;
+    }
+
+    static int receive(int fd) {
+        unsigned char c;
+        ssize_t n;
+        do n = read(fd, &c, 1); while (n < 0 && errno == EINTR);
+        return n == 1 ? int(c) : -1;
+    }
+
+    // The original checkpoint owns stdin, revision numbers and the general
+    // reparse path. Keep the build worker as a second, immutable checkpoint
+    // only if the program has direct runtime reads we can update in place.
+    // A child that cannot prove the edit local requests an ordinary reparse.
+    static constexpr int reparse = 75;
+    bool retain(Options& opt, Ftl::Program& prog, Ftl::IR::LowerOptions& lo) {
+#if defined(__linux__) || defined(__APPLE__)
+        using namespace Ftl;
+        if (channel < 0) return false;
+        live.retain_leaves(prog);
+        if (live.leaves.empty()) {
+            close(channel);
+            set_jobs(jobs);
+            return false;
+        }
+        file = opt.live_header;
+        for (usize k = 0; k < prog.globals.size(); ++k) prog.globals[k]->id = i32(k);
+        for (;;) {
+            pid_t pid = Run::fork_child();
+            if (!pid) {
+                close(channel);
+                set_jobs(jobs);
+                if (!live.link.revision) return false;
+                validate();
+                // Fragment parsers must not inherit the whole program's
+                // language boundaries, unit visibility or observation sink.
+                auto saved = exchange(parse_setup, ParseSetup{});
+                if (!live.replay(read_source(file.c_str()), prog, lo)) _exit(reparse);
+                parse_setup = saved;
+                opt.output += ".update";
+                return true;
+            }
+            int status = wait_worker(pid);
+            if (!live.link.revision) {
+                if (status) std::exit(status);
+                live.restore(Run::read_whole_fd(pack_fd));
+                close(pack_fd);
+                pack_fd = -1;
+            }
+            char reply = char(status);
+            if (write_all(channel, StringView(&reply, 1)) || receive(channel) != 'u') _exit(0);
+            ++live.link.revision;
+        }
+#else
+        return false;
+#endif
     }
 
     String request(Options& opt) {
@@ -80,6 +206,7 @@ struct EditSession {
         std::puts("ready");
         std::fflush(nullptr);
         char command[32];
+        pid_t retained = -1;
         while (std::fgets(command, sizeof command, stdin)) {
             StringView cmd(command);
             if (cmd == "quit\n") break;
@@ -95,22 +222,40 @@ struct EditSession {
             if (cmd == "build\n" && pack.empty()) pack_fd = Run::temp_fd(temp_root());
             if (opt.live && cmd == "build\n" && pack_fd < 0) fatal("--live: cannot create host index");
             if (update) ++live.link.revision;
+            if (update && retained >= 0) {
+                if (write_all(channel, "u")) fatal("--live: lost typed checkpoint");
+                int status = receive(channel);
+                if (status < 0) fatal("--live: lost typed checkpoint");
+                if (status != reparse) {
+                    std::printf("result %d\n", status);
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+            int pair[2];
+            bool offer = !opt.live_header.empty() && pack_fd >= 0 && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
             pid_t pid = Run::fork_child();
             if (!pid) {
-                set_jobs(jobs);
+                if (channel >= 0) close(channel), channel = -1;
+                if (offer) close(pair[0]), channel = pair[1];
+                else set_jobs(jobs);
                 opt.syntax_only = cmd == "check\n";
                 if (update) opt.output += ".update";
                 if (!opt.live && !opt.syntax_only && (pack_fd >= 0 || !pack.empty())) Backend::func_code_cache = &funcs;
                 validate();
+                if (!opt.live_header.empty()) return {};
                 String fresh = read_source(file.c_str());
                 if (!fresh.starts_with(prefix)) EditInput::restart("include prologue");
                 fresh.erase(0, prefix.size());
                 if (usize(std::ranges::count(fresh, '\n')) > lines) EditInput::restart("line capacity");
                 return fresh;
             }
-            int status = 0;
-            while (waitpid(pid, &status, 0) < 0)
-                if (errno != EINTR) fatal("--edit: waitpid: {}", std::strerror(errno));
+            if (offer) {
+                close(pair[1]);
+                if (receive(pair[0]) == 0) retained = pid, channel = pair[0];
+                else close(pair[0]);
+            }
+            int status = retained == pid ? 0 : wait_worker(pid);
             if (pack_fd >= 0) {
                 if (status == 0) {
                     pack = Run::read_whole_fd(pack_fd);
@@ -120,10 +265,11 @@ struct EditSession {
                 close(pack_fd);
                 pack_fd = -1;
             }
-            std::printf("result %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : 4);
+            std::printf("result %d\n", status);
             std::fflush(stdout);
 #endif
         }
+        if (retained >= 0) close(channel), wait_worker(retained);
         std::exit(0);
     }
 };

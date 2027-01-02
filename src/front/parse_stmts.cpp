@@ -2815,10 +2815,15 @@ void Parser::finish_local(const LocalDeclarator& ld) {
             i64 cv;
             if (ds.is_const && ty->is_integer() && checked && checked->kind != ExprKind::Int) {
                 bool sv = exchange(ce_no_ptr_int_, !ds.is_constexpr);
+                auto* edit = parse_setup.edit_bodies;
+                usize start = edit ? edit->observations.size() : 0;
                 bool ok = (ds.is_constexpr || !never_constant(checked, nullptr)) && const_eval(checked, &cv);
                 ce_no_ptr_int_ = sv;
-                if (ok) checked = int_lit(cv, ty, dloc);
-                else if (ds.is_constexpr) constexpr_failed(name, dloc);
+                if (ok) {
+                    Expr* result = int_lit(cv, ty, dloc);
+                    if (edit) edit->folded_call(start, checked, result);
+                    checked = result;
+                } else if (ds.is_constexpr) constexpr_failed(name, dloc);
             }
             Var *v = early ? early : add_local(name, ty, dloc), *image = nullptr;
             if (ty->is_scalar() && warn_on(Warn::UnusedVariable)) note_unused_candidate(v, ld.spec_from);

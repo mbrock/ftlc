@@ -8,6 +8,110 @@
 
 namespace Ftl {
 String float_text(f64 d, bool single);
+
+// An edit to a constexpr definition can affect callers whose tokens have
+// not changed. Admit a closed subset: no addresses, mutable state, hidden
+// arguments, or calls other than previously checked scalar expressions.
+bool EditBodies::scalar_expr(Func* f, const Expr* e) {
+    using enum ExprKind;
+    if (!e || !e->ty->is_arith() || e->ty->is_enum || e->ty->size > 8) return false;
+    switch (e->kind) {
+        case Int: case Float: return true;
+        case Var: return contains(f->params, e->var);
+        case Neg: case BitNot: case LogNot: case Cast: return scalar_expr(f, e->a);
+        case Cond: return scalar_expr(f, e->a) && scalar_expr(f, e->b) && scalar_expr(f, e->c);
+        case Call:
+            if (!pure.contains(e->fn) || any_of(e->cargs(), [&](Expr* a) { return !scalar_expr(f, a); })) return false;
+            callers[e->fn].push_back(f);
+            return true;
+        default:
+            return e->kind >= Add && e->kind <= LogOr && scalar_expr(f, e->a) && scalar_expr(f, e->b);
+    }
+}
+
+bool EditBodies::scalar_body(Func* f, const Stmt* body) {
+    auto scalar = [](Type* t) { return t->is_arith() && !t->is_enum && t->size <= 8 && !(t->cv & Type::cv_volatile); };
+    if (f->cls || f->runtime || f->implicit || f->tmpl_inst || f->inst_of || f->written_auto || f->va || f->ty->variadic
+        || f->params.size() > 4 || !scalar(f->ty->base) || any_of(f->params, [&](Var* v) { return !scalar(v->ty); }))
+        return false;
+    if (body->kind == StmtKind::Block && body->clist().size() == 1) body = body->clist().front();
+    return body->kind == StmtKind::Return && scalar_expr(f, body->expr);
+}
+
+// Reuse the real C++ expression parser and evaluator. This fragment cannot
+// see the rest of the translation unit: missing names, macros and other
+// lookup-dependent constructs must go back through the full frontend.
+bool EditBodies::refold(StringView expression, SrcLoc at, Func* f, i64& value) {
+    if (expression.empty() || expression.size() > 1024 || expression.contains("//") || expression.contains("/*")
+        || expression.find_first_not_of("0123456789 \t+-*/%()abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_") != StringView::npos)
+        return false;
+    LexResult part;
+    lex_plugin_support(expression, part.tokens, part.strings);
+    if (part.tokens.empty()) return false;
+    for (Token& t : part.tokens) {
+        t.line = at.line, t.col += at.col - 1;
+        if (t.kind == Tok::IntLit && !t.suffix && u64(t.ival) <= INT32_MAX) continue;
+        if (t.kind == Tok::LParen || t.kind == Tok::RParen || t.kind == Tok::Plus || t.kind == Tok::Minus
+            || t.kind == Tok::Star || t.kind == Tok::Slash || t.kind == Tok::Percent) continue;
+        if (!f || t.kind != Tok::Ident || none_of(f->params, [&](Var* p) { return p->name == t.sym; })) return false;
+    }
+    link_brackets(part.tokens.data(), part.tokens.size());
+    Parser p(part, 0, true);
+    if (f) {
+        p.fn_ = f;
+        p.push_scope();
+        for (Var* v : f->params) p.declare(v->name, EntryKind::Var, v, 0, at);
+    }
+    // Diagnose malformed edits against the new file, not the frozen text.
+    Expr* e = nullptr;
+    if (!p.softly([&] {
+            e = p.conditional();
+            return !diag_errors() && p.is(Tok::Eof) && e->ty->kind == TypeKind::Int && !e->ty->is_enum;
+        }, true)) return false;
+    if (!f) return p.const_eval(e, &value);
+    Stmt* s = f->body;
+    if (s->kind == StmtKind::Block) s = s->clist().front();
+    s->expr = e;
+    return true;
+}
+
+bool EditBodies::evaluate(Vec<Observation>& calls) {
+    LexResult part;
+    Parser p(part, 0, true);
+    for (Observation& use : calls) {
+        Func* f = use.callee;
+        if (!(use.mode & 16) || (use.mode & Failed) || f->ty->base->kind != TypeKind::Int) return false;
+        p.ce_wrap_ = use.mode & 1;
+        p.ce_strict_ = use.mode & 2;
+        p.rt_folding_ = use.mode & 4;
+        p.c_constexpr_init_ = use.mode & 8;
+        Expr* e = p.mk(ExprKind::Call, f->ty->base, f->loc);
+        e->fn = f;
+        for (usize j = 0; j < f->params.size(); ++j) {
+            Type* t = f->params[j]->ty;
+            if (t->kind != TypeKind::Int) return false;
+            e->args().push_back(p.int_lit(use.args[j], t, f->loc));
+        }
+        if (!p.const_eval(e, &use.result)) return false;
+    }
+    return true;
+}
+
+bool EditBodies::replay_folds(const Vec<FoldPlan>& slots, Vec<u8>& dirty) {
+    LexResult part;
+    Parser p(part, 0, true);
+    for (usize k = 0; k < slots.size(); ++k) {
+        if (!dirty[k] || slots[k].order.empty()) continue;
+        for (auto [result, op] : slots[k].order) {
+            if (result->ty != op->ty || !p.int_binop(op, &result->ival)) return false;
+        }
+        // A changed input can disappear at a fold, e.g. (v + 10) % 10.
+        // Only the final constants are visible to the runtime expression.
+        dirty[k] = any_of(slots[k].outputs, [](auto out) { return out.first->ival != out.second; });
+    }
+    return true;
+}
+
 namespace {
 
 String cfmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
@@ -2276,8 +2380,8 @@ struct ConstEval {
         else f->ce_memo_no = true;
         return yes;
     }
-    bool memoizable(Func* f) const {
-        if (steps < memo_min_steps) [[likely]] return false;
+    bool memoizable(Func* f, bool tracked) const {
+        if (steps < memo_min_steps && !tracked) [[likely]] return false;
         if (!f->ce_memo_yes && (f->ce_memo_no || !memo_kind(f))) return false;
         if (u32& skip = f->rare.own().ce_skip) [[likely]] return --skip, false;
         return !no_reads && !addr_ints && !identity && !aliased;
@@ -2535,8 +2639,25 @@ struct ConstEval {
         }
         if (!f->body || f->params.size() != nargs) return fail(), 0;
         if (f->body_errors) [[unlikely]] return fail(), 0;
-        bool memo = memoizable(f);
-        if (memo && memo_find(f, argstack.data() + base, nargs, &nv)) return nv;
+        auto* edit = parse_setup.edit_bodies;
+        bool tracked = edit && f->constexpr_kind >= 2 && edit->pure.contains(f);
+        auto observe = [&](i64 value, bool hit) {
+            // A pure parent observes this result internally. Only the value
+            // escaping the chain can dirty its caller. Unknown interpreters
+            // and declaration contexts have no patchable consumer.
+            if (tracked && (!cur_fn || !edit->pure.contains(cur_fn))) {
+                EditBodies::Observation use{cur_fn ? nullptr : p->fn_, f, mode(), value};
+                // A failed call can be observable without being a diagnostic:
+                // __builtin_constant_p(q(0)) can become true on the next save.
+                if (!ok) use.mode |= EditBodies::Failed;
+                std::copy_n(argstack.data() + base, nargs, use.args);
+                edit->observations.push_back(use);
+                if (hit) ++edit->memo_hits;
+            }
+            return value;
+        };
+        bool memo = memoizable(f, tracked);
+        if (memo && memo_find(f, argstack.data() + base, nargs, &nv)) return observe(nv, true);
         const u64 taint0 = memo_mark();
         int deepest0 = exchange(deepest, depth);
         usize saved_base = env_base, frame = env.size(), start = mem.size(), saved_start = frame_start;
@@ -2574,7 +2695,7 @@ struct ConstEval {
         env_base = saved_base;
         int used = deepest - depth;
         deepest = std::max(deepest, deepest0);
-        if (!ok) return 0;
+        if (!ok) return observe(0, false);
         Type* rt = f->ty->base;
         i64 slot = nargs ? argstack[base] : 0;
         reclaim(start, rt, rt->is_aggregate() ? slot : r);
@@ -2583,7 +2704,7 @@ struct ConstEval {
         if (fl != Ret) return off_end = true, fail(), 0;
         r = rt->is_float() ? fval(dbl(r), rt) : rt->is_integer() ? wrap(r, rt) : r;
         if (memo && memo_mark() == taint0 && !addr_ints && !identity && !aliased) memo_store(f, argstack.data() + base, nargs, r, used);
-        return r;
+        return observe(r, false);
     }
 
     static bool contains(Stmt* s, Stmt* target) {

@@ -60,6 +60,9 @@ Expr* Parser::vph_lit(i64 v, u8 vph, SrcLoc loc) {
 Expr* Parser::folded_const(Var* v, SrcLoc loc) {
     Expr* e = int_lit(v->const_value, unref(v->ty), loc);
     e->var = v;
+    if (auto* edit = parse_setup.edit_bodies; edit && v->global)
+        if (auto it = edit->constants.find(v); it != edit->constants.end())
+            it->second.reads.push_back({fn_, e});
     return e;
 }
 
@@ -346,6 +349,10 @@ Var* Parser::constant_object(Type* t, Vec<u8> img, Vec<Var::Reloc> relocs, SrcLo
     g->const_agg = g->is_const = true;
     g->ro_image = true;
     g->loc = loc;
+    // A compiler-created literal copied into an automatic object is part
+    // of the consuming body. A relocation could point into host storage.
+    if (auto* edit = parse_setup.edit_bodies; edit && edit->first != SIZE_MAX && fn_ && g->crelocs().empty())
+        edit->literals[g] = fn_;
     return g;
 }
 
@@ -371,7 +378,13 @@ Expr* Parser::immediate_call(Expr* e) {
     }
     if (t->is_integer() || t->kind == TypeKind::Bool) {
         i64 v;
-        if (const_eval(e, &v)) return int_lit(v, t, e->loc);
+        auto* edit = parse_setup.edit_bodies;
+        usize start = edit ? edit->observations.size() : 0;
+        if (const_eval(e, &v)) {
+            Expr* result = int_lit(v, t, e->loc);
+            if (edit) edit->folded_call(start, e, result);
+            return result;
+        }
     } else if (t->is_float()) {
         f64 d;
         if (const_eval_float(e, &d)) {
@@ -2481,6 +2494,9 @@ Expr* Parser::fold(Expr* e) {
     if (!int_binop(e, &v)) return e;
     Expr* r = int_lit(wrap_int(v, e->ty), e->ty, e->loc);
     r->in_union = true;
+    if (auto* edit = parse_setup.edit_bodies; edit && edit->capture_folds && fn_ && cxx()
+        && e->ty->kind == TypeKind::Int && e->a->ty->kind == TypeKind::Int && e->b->ty->kind == TypeKind::Int)
+        edit->folds.emplace(r, e);
     return r;
 }
 

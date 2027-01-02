@@ -569,6 +569,7 @@ static_assert(std::is_trivially_copyable_v<ParseState> && std::is_trivially_copy
 
 class Parser : TokenCursor, ParseState, SoftState {
     friend struct ConstEval;
+    friend struct Ftl::EditBodies;
     friend struct Loader;
     friend struct ViewMaker;
 

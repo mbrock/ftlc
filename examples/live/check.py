@@ -30,6 +30,8 @@ const char* title();
 int twice(int n) { return n * 2; }
 int checked(int n) { if (n < 0) throw 42; return n; }
 int probe(int);
+int row();
+int entry(int);
 int left(int n) { return step(n); }
 int right(int n) { return twin(n); }
 int main() {
@@ -43,6 +45,11 @@ int main() {
         if (cmd == 'c') ftl::live::commit(prepared);
         if (cmd == 'x') ftl::live::commit(prepared - 1);
         if (cmd == 's') { saved = title(); ++shared; local += 10; }
+        if (cmd == 'v') {
+            printf("%d %d %d\\n", row(), entry(0), entry(1));
+            fflush(stdout);
+            continue;
+        }
         if (cmd == 'e') {
             try { printf("returned %d\\n", probe(4)); }
             catch (int error) { printf("caught %d\\n", error); }
@@ -57,7 +64,10 @@ int main() {
     }
 }
 ''')
-    original = '''extern int shared;
+    original = '''consteval int offset(int n) { return n + 2; }
+int row() { return __builtin_LINE(); }
+int entry(int i) { constexpr int a[] = {offset(1), offset(4)}; return a[i]; }
+extern int shared;
 extern thread_local int local;
 int twice(int);
 int checked(int);
@@ -132,6 +142,17 @@ const char* title() { return "old"; }
             turn('e', 'caught 42')
             update(original.replace('twice(n)', 'checked(-n)', 1), 9, 3)
             turn('e', 'caught 42')
+            # Neither consumer changes tokens. One observes the new line
+            # number, the other needs a new array image in the revision.
+            turn('v', '2 3 6')
+            update(original.replace('return n + 2;', '\nreturn n + 9;'), 10)
+            turn('p', '27 27 27 17 old live')
+            turn('c', '27 27 27 17 old live')
+            turn('v', '3 10 13')
+            update(original, 11)
+            turn('p', '27 27 27 17 old live')
+            turn('c', '27 27 27 17 old live')
+            turn('v', '2 3 6')
             game.stdin.write('q')
             game.stdin.flush()
             assert game.wait(timeout=5) == 0

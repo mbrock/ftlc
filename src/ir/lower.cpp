@@ -391,9 +391,9 @@ class Lowerer {
         mod.globals.reserve(prog.globals.size());
         for (Var* g : prog.globals) {
             Global& gl = mod.globals.emplace_back();
-            // Revision code gets every address from the running host. Keep
-            // only the indices unless lowering needs a section or jump table.
-            if (opts.patch && prog.section_vars.empty() && !g->const_image) continue;
+            // Revision code gets storage from the host, but needs its own
+            // constants, plus any sections or jump tables used by lowering.
+            if (opts.patch && prog.section_vars.empty() && !g->const_image && !opts.live_literals->contains(g)) continue;
             gl.name = String(interner().name(g->name));
             if (g->own_name && gl.name == "environ") gl.name += '.';
             if (!g->cdata().empty()) gl.data = std::move(g->data());

@@ -25,6 +25,7 @@ struct LowerOptions {
     // For a live revision, stop at definitions already resident in the host.
     const Vec<Func*>* patch = nullptr;
     const Vec<u8>* resident = nullptr;
+    const UnorderedMap<Var*, Func*>* live_literals = nullptr;
     UnorderedMap<Func*, Function*>* live_symbols = nullptr;
     const Vec<String>* units = nullptr;
     UnorderedSet<const Func*>* reached = nullptr;

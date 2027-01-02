@@ -1,0 +1,150 @@
+"""Run a shared-header regression or benchmark N callers in one live host."""
+import os
+from pathlib import Path
+import re
+import select
+from statistics import median
+import subprocess as sp
+import sys
+import tempfile
+from time import perf_counter
+
+here = Path(__file__).resolve().parent
+mac = sys.platform == 'darwin'
+count = int(sys.argv[1]) if len(sys.argv) > 1 else 4
+rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+assert 2 <= count <= 4000 and rounds > 0
+original = '''#pragma once
+inline constexpr int capacity = 6;
+constexpr int adjust(int x) { return x+capacity; }
+constexpr int residue(int x) { return adjust(x)%5; }
+consteval int colour(int x) { return x+4; }
+consteval int shade(int x) { return x+7; }
+consteval int outer(int x) { return shade(x)%10; }
+constexpr int probe(int x) { return 1%x; }
+constexpr int width(int x) { return x+2; }
+struct Data { char bytes[width(3)]; };
+inline int before() { return __COUNTER__; }
+constexpr int numbered(int x) { return x+__COUNTER__; }
+inline int gap() { return __COUNTER__-before(); }
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    out = Path(tmp).resolve()
+    header, a, b = (out / name for name in ('shared.hh', 'a.cc', 'b.cc'))
+    header.write_text(original)
+    callers = [f'int f{i}() {{ constexpr int v=colour(7); return v+{i}; }}\n' for i in range(count)]
+    a.write_text('''#include "shared.hh"
+int left() { const int limit=capacity; return limit+2; }
+int nested() { constexpr int v=outer(5); return v; }
+int folded() { constexpr int v=shade(5); return (v*3+4)%10; }
+int test() { return __builtin_constant_p(probe(0)); }
+''' + ''.join(callers[::2]))
+    b.write_text('''#include "shared.hh"
+#include "host.hh"
+#include <cstdio>
+int left(); int nested(); int folded(); int test();
+int right() { constexpr int v=residue(1); return v*3; }
+''' + ''.join(callers[1::2]) + ''.join(f'int f{i}();\n' for i in range(0, count, 2)) + '''
+int main() {
+    int turns = 0;
+    while (getchar() != EOF) {
+        ftl::live::poll();
+        printf("%d %d %d %d %d %d %d", ++turns, left(), right(), nested(), folded(), test(), gap());
+''' + ''.join(f'        printf(" %d", f{i}());\n' for i in range(count)) + '''
+        puts(""); fflush(stdout);
+    }
+}
+''')
+    host = out / 'host'
+    obj = host if mac else out / 'host.o'
+    args = [os.environ['FTLC'], f'--live-header={header}', '-std=c++23', '-O0',
+            f'-DFTLC_LIVE_DIR="{out}"', f'-I{here}', a, b, '-o', obj]
+    if mac:
+        sp.run(['cc', '-dynamiclib', here / 'host.c', '-o', out / 'loader.dylib'], check=True)
+        args.append(f'-DFTLC_LIVE_DYLIB="{out}/loader.dylib"')
+    else:
+        args.append('--native-object')
+    log = out / 'log'
+    with log.open('w') as err, sp.Popen(args, stdin=sp.PIPE, stdout=sp.PIPE, stderr=err, text=True) as cc:
+        def request(command, status=0):
+            offset = log.stat().st_size
+            start = perf_counter()
+            cc.stdin.write(command + '\n')
+            cc.stdin.flush()
+            result = cc.stdout.readline().strip()
+            elapsed = (perf_counter() - start) * 1000
+            notes = log.read_bytes()[offset:].decode()
+            assert result == f'result {status}', (result, status, notes)
+            return elapsed, notes
+
+        assert cc.stdout.readline() == 'ready\n', log.read_text()
+        request('build')
+        if not mac:
+            sp.run(['cc', obj, here / 'host.c', '-pthread', '-ldl', '-lm', '-o', host], check=True)
+        with sp.Popen([host], stdin=sp.PIPE, stdout=sp.PIPE, stderr=err, text=True) as game:
+            revision = 0
+
+            def turn(value=11, left=8, right=6, nested=2, folded=0, probe=0, gap=2):
+                game.stdin.write('.')
+                game.stdin.flush()
+                assert select.select([game.stdout], [], [], 5)[0], 'host stopped responding'
+                got = list(map(int, game.stdout.readline().split()))
+                expected = [revision+1, left, right, nested, folded, probe, gap, *range(value, value+count)]
+                assert got == expected, (got[:12], expected[:12], log.read_text()[-1000:])
+
+            def update(old, new, lowered=None, status=0, suffix=''):
+                global revision
+                revision += 1
+                header.write_text(original.replace(old, new) + suffix)
+                elapsed, notes = request('update', status)
+                if status:
+                    return
+                if lowered is not None:
+                    assert re.search(rf'\b{lowered} functions? lowered', notes), notes
+                image, delta = out / str(revision), Path(str(obj) + '.update')
+                if mac:
+                    delta.rename(image)
+                else:
+                    sp.run(['ld', '-shared', '-z', 'defs', delta, '-o', image], check=True)
+                (out / 'next').symlink_to(image.name)
+                (out / 'next').replace(out / 'current')
+                return elapsed
+
+            turn()
+            samples = {'equivalent': [], 'changed': [], 'undo': [], 'reparse': []}
+            for _ in range(rounds):
+                # The control makes the same change outside the retained
+                # spans too. Only the frontend work differs from 'changed'.
+                for case, expr, lowered, result in [('equivalent', 'x+2+2', 0, 11), ('changed', 'x+5', count, 12),
+                                                     ('undo', 'x+4', 0, 11), ('reparse', 'x+5', count, 12)]:
+                    start = perf_counter()
+                    elapsed = update('x+4', expr, lowered, suffix='// recheck\n' if case == 'reparse' else '')
+                    turn(result)
+                    samples[case].append((elapsed, (perf_counter() - start) * 1000))
+            update('x+7', 'x+17', 0)  # Both modulo results are unchanged.
+            turn()
+            update('x+7', 'x+18', 2)
+            turn(nested=3, folded=3)
+            update('capacity = 6', 'capacity = 11', 1)  # Only the direct reader changes.
+            turn(left=13)
+            update('capacity = 6', 'capacity = 5+4', 2)
+            turn(left=11, right=0)
+            update('x+4', 'x+missing', status=1)
+            turn(left=11, right=0)
+            update('x+2', 'x+3', status=3)  # An array bound escaped into a type.
+            turn(left=11, right=0)
+            update('1%x', 'x+1', 1)  # The previously failed probe now succeeds.
+            turn(probe=1)
+            update('x+__COUNTER__', 'x+1')  # Affects the following function too.
+            turn(gap=1)
+            a.write_text(a.read_text() + '\nint unrelated;\n')
+            update('x+4', 'x+8', status=3)
+            turn(gap=1)
+            game.stdin.close()
+            assert game.wait(timeout=5) == 0
+        cc.stdin.close()
+        assert cc.wait(timeout=5) == 0
+    print(f'{count} callers, {rounds} rounds, medians (ms)')
+    for case, times in samples.items():
+        compile_ms, turn_ms = map(median, zip(*times))
+        print(f'{case:12} compiler {compile_ms:6.2f}    write to verified host reply {turn_ms:6.2f}')

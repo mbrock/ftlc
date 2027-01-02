@@ -9,6 +9,12 @@ namespace Ftl {
 static void strip_attributes(LexResult& lx, usize from, bool cxx);
 
 Program Parser::run() {
+    // Header users can occur anywhere in the program. The constructor
+    // has now normalized operator co_await and fixed up token positions.
+    if (auto* edit = parse_setup.edit_bodies; edit && !lx_.edit) {
+        edit->first = user_start_;
+        edit->tokens.assign(toks_.begin() + user_start_, toks_.begin() + prog_end_);
+    }
     if (has_exc_) init_exceptions();
     install_diag_context();
     // C records callback IDs and queues address-taken bodies in each unit.

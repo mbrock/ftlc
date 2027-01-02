@@ -7243,8 +7243,10 @@ Stmt* Parser::function_block(u32 fn_depth) {
         b = body_block();
     }
     if (auto* edit = parse_setup.edit_bodies; edit && fn_ && diag_body_start >= edit->first
-        && pos_ > diag_body_start && pos_ - edit->first <= edit->tokens.size())
+        && pos_ > diag_body_start && pos_ - edit->first <= edit->tokens.size()) {
         edit->bodies.push_back({fn_, diag_body_start - edit->first, pos_ - edit->first});
+        if (fn_->constexpr_kind >= 2 && !checked && edit->scalar_body(fn_, b)) edit->pure.insert(fn_);
+    }
     if (fn_ && !in_runtime()) {
         UnorderedSet<u32> known;
         if (!body_label_uses_.empty()) known.insert(body_labels_.begin(), body_labels_.end());
@@ -8050,6 +8052,10 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
                 && !(tu_main_lines_ && weak_definition())) {
                 g->const_init = true;
                 g->const_value = c->ival;
+                if (auto* edit = parse_setup.edit_bodies; edit && cxx() && ds.is_constexpr && !ds.is_auto
+                    && !ds.is_extern && !ds.is_tls && !ty->is_enum && ty->size <= 8 && cfrom >= edit->first
+                    && pos_ > cfrom + 1 && pos_ - edit->first <= edit->tokens.size() && toks_[cfrom].kind == Tok::Assign)
+                    edit->constants.try_emplace(g, EditBodies::Initializer{cfrom + 1 - edit->first, pos_ - edit->first, {}});
             } else if (!cxx() && ds.is_constexpr
                        && (is_i128(ty) || ty->bitw > 64 || is_sf(ty) || is_cplx(ty) || ty->is_struct())
                        && c->kind == ExprKind::InitList) {
