@@ -8,6 +8,18 @@ struct EditSession {
     int jobs = 0;
     String file, prefix;
     usize lines = 0;
+    Ftl::Backend::FuncCodeCache funcs;
+    String pack;
+    int pack_fd = -1;
+
+    void finish() {
+        using namespace Ftl;
+        if (funcs.fresh.empty()) return;
+        if (pack_fd >= 0) write_all(pack_fd, BuildCache::encode_pack(funcs.fresh));
+        if (funcs.verify)
+            std::fprintf(stderr, "function code cache: %zu reused (verified), %zu generated\n",
+                         funcs.hits.load(), funcs.misses.load());
+    }
 
     void prepare(Vec<Unit>& units) {
         using namespace Ftl;
@@ -60,6 +72,8 @@ struct EditSession {
         Track::recorder = nullptr;
         if (deps.uncacheable) EditInput::restart(deps.uncacheable);
         if (diag_errors()) diag_finish();
+        const char* verify = std::getenv("FTLC_CACHE_VERIFY");
+        funcs.verify = verify && *verify && std::strcmp(verify, "0") != 0;
         std::puts("ready");
         std::fflush(nullptr);
         char command[32];
@@ -69,10 +83,15 @@ struct EditSession {
             if (cmd != "check\n" && cmd != "build\n") fatal("--edit expects check, build or quit");
             if (cmd == "build\n" && opt.syntax_only) fatal("--edit -fsyntax-only accepts check or quit");
 #if defined(__linux__) || defined(__APPLE__)
+            // The first successful build sends a private code pack back to
+            // this checkpoint. Later children inherit it read-only. A short
+            // write, a crash, or a failed compile cannot publish a partial pack.
+            if (cmd == "build\n" && pack.empty()) pack_fd = Run::temp_fd(temp_root());
             pid_t pid = Run::fork_child();
             if (!pid) {
                 set_jobs(jobs);
                 opt.syntax_only = cmd == "check\n";
+                if (!opt.syntax_only && (pack_fd >= 0 || !pack.empty())) Backend::func_code_cache = &funcs;
                 validate();
                 String fresh = read_source(file.c_str());
                 if (!fresh.starts_with(prefix)) EditInput::restart("include prologue");
@@ -83,6 +102,14 @@ struct EditSession {
             int status = 0;
             while (waitpid(pid, &status, 0) < 0)
                 if (errno != EINTR) fatal("--edit: waitpid: {}", std::strerror(errno));
+            if (pack_fd >= 0) {
+                if (status == 0) {
+                    pack = Run::read_whole_fd(pack_fd);
+                    if (!BuildCache::decode_pack(pack, funcs.old)) funcs.old.clear(), pack.clear();
+                }
+                close(pack_fd);
+                pack_fd = -1;
+            }
             std::printf("result %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : 4);
             std::fflush(stdout);
 #endif

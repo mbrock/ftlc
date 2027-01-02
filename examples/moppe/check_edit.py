@@ -16,7 +16,14 @@ constexpr int first = __COUNTER__;
 ''')
 other.write_text('''#define SCALE(x) ((x) * 21)
 const char* name(void) { return "from C"; }
-int times(int x) { return SCALE(x); }
+static _Thread_local volatile int offset = 1;
+__attribute__((noinline)) int times(int x) {
+    switch (x + offset) {
+        case 0: return 1; case 1: return 37; case 2: return 11;
+        case 3: return SCALE(2); case 4: return 67; case 5: return 15;
+        case 6: return 9; case 7: return 12; default: return -1;
+    }
+}
 ''')
 prefix = '#include "scale.h"\n'
 body = '''extern "C" const char* name();
@@ -31,7 +38,7 @@ int main() {
 '''
 main.write_text(prefix + body)
 mac = sys.platform == 'darwin' or '--cross-mac' in sys.argv
-args = [os.environ['FTLC'], '-std=c++23', '-O0', other, first, main]
+args = [os.environ['FTLC'], '-std=c++23', '-O3' if '-O3' in sys.argv else '-O0', other, first, main]
 if mac:
     # Mach-O's signature uses the basename of the executable.
     warm = exe
@@ -52,7 +59,9 @@ with sp.Popen([*args, '--edit', '-o', warm], stdin=sp.PIPE, stdout=sp.PIPE, text
         expect(f'result {status}')
 
     expect('ready')
+    request(prefix + body.replace('times(2)', 'missing()'), 1, 'build')
     for edit in (body, body.replace('return SCALE(3)', 'const char* s = "two";\n    return SCALE(s[0] - 113)'),
+                 body.replace('times(2) != 93', 'times(3) != 118'),
                  body.replace('return SCALE(3)', '#if defined(TITLE)\n    return SCALE(3)') + '#else\n#error bad\n#endif\n'):
         request(prefix + edit, 0, 'build')
         sp.run([*args, '-o', cold], check=True)
@@ -62,7 +71,7 @@ with sp.Popen([*args, '--edit', '-o', warm], stdin=sp.PIPE, stdout=sp.PIPE, text
             sp.run(['cc', warm, '-lm', '-o', exe], check=True)
         if '--cross-mac' not in sys.argv:
             sp.run([exe], check=True)
-        request(prefix + edit.replace('times(2)', 'missing()'), 1)
+        request(prefix + edit.replace('+ times(', '+ missing('), 1)
     request(prefix + body, 0)
     request('#include "different.h"\n' + body, 3)
     request(prefix + '#define SCALE(x) 0\n' + body, 3)

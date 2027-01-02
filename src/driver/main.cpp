@@ -3606,8 +3606,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (inline_notes) IR::collect_inline_notes(true);
     bool facts = !opt.facts.empty() && !opt.emit_ir;
     static Backend::FuncMemo memo;
-    bool pack = Backend::func_code_cache && opt.opt_level > 0;
-    if (Ftl::target_is_x64 && (!opt.native_object || pack) && !opt.emit_ir && !inline_notes && !facts
+    bool pack = Backend::func_code_cache && (opt.opt_level > 0 || editing);
+    if (((target_is_x64 && !opt.native_object) || (pack && (target_is_x64 || target_os_macos)))
+        && !opt.emit_ir && !inline_notes && !facts
         && opt.pgo == Options::Pgo::None && !co.debug && !co.symbols && !debug_env().syms) {
 #if defined(FTL_ARCH_X64)
         exe.copies = !opt.native_object;
@@ -3769,6 +3770,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         std::fprintf(stderr, "  %s%-18s %9.1f us%s\n", B, "total", total, R);
     }
     diag_summary();
+    if (editing) editing->finish();
     if (skip_teardown && !cache_session && !std::getenv("FTLC_PROFILE")) {
         std::fflush(nullptr);
         _exit(0);

@@ -8834,7 +8834,7 @@ String encode_code(const FuncCode& fc, CodeRefs& refs) {
     return out;
 }
 
-bool decode_code(StringView in, const CodeRefs& refs, FuncCode& fc) {
+bool decode_code(StringView in, const CodeRefs& refs, FuncCode& fc, usize locals = 0) {
     auto get = [&](u64& v) {
         if (in.size() < 8) return false;
         std::memcpy(&v, in.data(), 8);
@@ -8856,6 +8856,7 @@ bool decode_code(StringView in, const CodeRefs& refs, FuncCode& fc) {
         if (!get(at) || !get(index) || !get(addend) || !get(bits) || at + 4 > fc.a.code.size()) return false;
         SymReloc r{static_cast<u32>(at), i32(i64(index)), i64(addend),
                    (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0, (bits & 32) != 0};
+        if (r.local && usize(r.index) >= locals) return false;
         if (!r.pool && !r.local && !r.code) {
             const Vec<i32>& list = (r.is_string ? refs.strings : refs.globals).list;
             if (r.index < 0 || usize(r.index) >= list.size()) return false;
@@ -8944,7 +8945,6 @@ static String read_memo_file(const String& path) {
 bool Executable::memo(IR::Function& f, int level) {
     FuncMemo* fm = func_memo;
     FuncCodeCache* cc = func_code_cache;
-    if (level <= 0) cc = nullptr;
     bool disk = fm && !fm->disk.empty(), all = disk || cc;
     if (!fm || !(fm->image || !fm->record.empty() || all) || opts_.debug || opts_.symbols
         || (!f.c_runtime && (!all || has_musttail(f))) || f.profiled || !f.local_consts.empty() || f.naked_asm
@@ -9008,13 +9008,16 @@ bool Executable::memo(IR::Function& f, int level) {
         p->pack_key = p->packed(cc->salt);
         auto it = cc->old.find(p->pack_key);
         auto* out = it == cc->old.end() ? nullptr : new FuncCode;
-        if (out && !decode_code(it->second, p->refs, *out)) {
+        Vec<Vec<u8>> constants;
+        StringView bytes = out ? it->second : StringView();
+        if (out && (!unpack_constants(bytes, constants) || !decode_code(bytes, p->refs, *out, constants.size()))) {
             delete out;
         } else if (out && !cc->verify) {
             ++cc->hits;
             out->code_hash
                 = std::hash<StringView>{}({reinterpret_cast<const char*>(out->a.code.data()), out->a.code.size()});
             out->cached = {std::move(p->pack_key), {}, it->second};
+            f.local_consts = std::move(constants);
             f.code = out;
             delete p;
             return true;
@@ -9031,6 +9034,11 @@ bool Executable::memo(IR::Function& f, int level) {
 
 static void memo_done(const Function& f, MemoPending& p, const FuncCode& out) {
     FuncMemo* fm = func_memo;
+    if (p.from_pack) {
+        if (p.stored != out.cached.code)
+            fatal("FTLC_CACHE_VERIFY: the cached code of '{}' differs from its code generated now", f.name);
+        return;
+    }
     if (!f.local_consts.empty() || f.asm_impossible_at) return;
     if (p.stored.empty() && fm->disk.empty() && fm->record.empty()) return;
     CodeRefs mem = f.byte_loop && !p.mem.empty() ? memo_refs_mem(p) : CodeRefs();
@@ -9038,10 +9046,8 @@ static void memo_done(const Function& f, MemoPending& p, const FuncCode& out) {
     Hash128 key = f.byte_loop ? p.key_mem : p.key;
     if (!p.stored.empty()) {
         if (now != p.stored || (p.stored_key != Hash128{} && key != p.stored_key))
-            fatal("{} of '{}' differs from its code generated now",
-                  p.from_pack ? "FTLC_CACHE_VERIFY: the cached code" : "FTLC_RTMEMO_VERIFY: the memo's code",
-                  f.name);
-        if (!p.from_pack) ++fm->hits;
+            fatal("FTLC_RTMEMO_VERIFY: the memo's code of '{}' differs from its code generated now", f.name);
+        ++fm->hits;
         return;
     }
     if (!fm->disk.empty()) write_file_atomically(fm->disk + p.key.hex(), now, true);
@@ -9060,7 +9066,7 @@ static void code_of(Function& f, const Module& m, const CodegenOptions& opts, Fu
     std::memcpy(key.data(), &h.lo, 8);
     std::memcpy(key.data() + 8, &h.hi, 8);
     auto it = c->old.find(key);
-    if (it != c->old.end() && decode_code(it->second, refs, out)) {
+    if (it != c->old.end() && decode_code(it->second, refs, out, f.local_consts.size())) {
         ++c->hits;
         if (c->verify) {
             FuncCode fresh;
@@ -9090,10 +9096,9 @@ void Executable::take(IR::Function& f) {
     const bool ran = f.profiled && f.blocks[0]->count, never = f.profiled && !ran;
     auto* p = static_cast<MemoPending*>(f.memo);
     if (p && !p->pack_key.empty()) {
-        ++func_code_cache->misses;
+        if (!p->from_pack) ++func_code_cache->misses;
         generate(&f, *m_, opts_, out);
-        bool keep = f.local_consts.empty() && !f.asm_impossible_at;
-        out.cached = {std::move(p->pack_key), keep ? encode_code(out, p->refs) : String(), {}};
+        out.cached = {std::move(p->pack_key), pack_code(encode_code(out, p->refs), f), {}};
     } else {
         code_of(f, *m_, opts_, out);
     }

@@ -230,6 +230,41 @@ Hash128 code_key(const Function& f, const Module& m, const CodegenOptions& o, St
 
 void code_put(String& out, u64 v) { out.append(reinterpret_cast<const char*>(&v), 8); }
 
+// The optimizer makes per-function vector constants and lookup tables.
+// Replay those in order, before resolve_local_constants pools them across
+// the module. The code contains local indices, not final pool addresses.
+String pack_code(String code, const Function& f) {
+    if (code.empty() || f.asm_impossible_at) return {};
+    for (const auto& c : f.local_consts) {
+        code.append(reinterpret_cast<const char*>(c.data()), c.size());
+        code_put(code, c.size());
+    }
+    code_put(code, f.local_consts.size());
+    return code;
+}
+
+bool unpack_constants(StringView& code, Vec<Vec<u8>>& constants) {
+    auto pop = [&] {
+        u64 n;
+        std::memcpy(&n, code.data() + code.size() - 8, 8);
+        code.remove_suffix(8);
+        return n;
+    };
+    if (code.size() < 8) return false;
+    u64 n = pop();
+    if (n > code.size() / 8) return false;
+    constants.resize(n);
+    while (n) {
+        if (code.size() < 8) return false;
+        u64 bytes = pop();
+        if (bytes > code.size()) return false;
+        const auto* end = reinterpret_cast<const u8*>(code.data() + code.size());
+        constants[--n].assign(end - bytes, end);
+        code.remove_suffix(bytes);
+    }
+    return true;
+}
+
 static void key_callee_facts(KeyWords& h, const Function& c) {
     key_name(h, c.name);
     key_u64(h, c.target_isa);
@@ -284,7 +319,7 @@ struct MemoKey {
     Vec<Function*> mem;
 
     String packed(StringView salt) const {
-        Hash128 k = Hasher().add(salt).add_u64(key.lo).add_u64(key.hi).finish();
+        Hash128 k = Hasher().field("code with constants").add(salt).add_u64(key.lo).add_u64(key.hi).finish();
         String out(16, '\0');
         std::memcpy(out.data(), &k.lo, 8);
         std::memcpy(out.data() + 8, &k.hi, 8);
@@ -298,7 +333,7 @@ struct MemoKey {
         static thread_local KeyWords h;
         h.w.clear();
         h.field("ftlc function memo 1").add_u64(code.lo).add_u64(code.hi);
-        key_u64(h, u64(level) | u64(sanitize.checks) << 8 | u64(sanitize.abort) << 40);
+        key_u64(h, u64(u8(level)) | u64(sanitize.checks) << 8 | u64(sanitize.abort) << 40);
         key_u64(h, u64(sanitize.trap) | u64(signed_wrap) << 1 | u64(rounding_math) << 2 | u64(profiling) << 3
                        | u64(m.main == &f) << 5 | u64(f.reachable) << 6
                        | u64(sanitize.cxx20_shift) << 7 | u64(plain_char_signed) << 8 | u64(f.o0_vector) << 9);

@@ -27,7 +27,10 @@ constexpr u32 FS0 = 29, FS1 = 30, FS2 = 31;
 constexpr i32 V = 32;
 constexpr u32 X18 = 18;
 i32 lse_global = -1;
+i32 tls_slot = -1;
 u64 tls_bound = ~u64{0};
+
+#include "backend/code_key.h"
 
 struct DataFix {
     u32 at;
@@ -57,6 +60,7 @@ struct FuncCode {
     Vec<DataFix> data;
     Vec<CallFix> calls;
     Vec<Pair<u32, u32>> code_words;
+    FuncCodeCache::Code cached;
 };
 
 bool is_fp(Ty t) { return t == Ty::F64 || t == Ty::F32; }
@@ -1872,16 +1876,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     void data_addr(u32 r, i32 index, bool is_string) { mov_addr(a_, out_.data, r, index, is_string, false); }
     void thread_ptr(u32 r, u32 t) {
-        auto slot = find(mod_.globals, "__ftl_tls_slot", &Global::name);
-        if (slot == mod_.globals.end())
+        if (tls_slot < 0)
             fatal("internal: a64: a thread-local object without __ftl_tls_slot in {}", codegen_fn);
-        i32 g = i32(slot - mod_.globals.begin());
         a_.ins(mrs_tpidrro(r));
         a_.ins(logic_imm(Logic::And, 1, r, r, u32(bitmask_imm(~u64{7}, 1)))
         );
-        out_.data.push_back({u32(a_.pos()), g, 0, false, RelocKind::A64AdrPage21});
+        out_.data.push_back({u32(a_.pos()), tls_slot, 0, false, RelocKind::A64AdrPage21});
         a_.ins(0x90000000u | t);
-        out_.data.push_back({u32(a_.pos()), g, 0, false, RelocKind::A64Lo12});
+        out_.data.push_back({u32(a_.pos()), tls_slot, 0, false, RelocKind::A64Lo12});
         a_.ins(ldst_uimm(3, 1, false, t, t, 0));
         a_.ins(ldst_reg(3, 1, false, r, r, t));
     }
@@ -4542,6 +4544,70 @@ void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool 
     fatal("internal: a64: branches of {} do not reach", codegen_fn);
 }
 
+struct MemoPending : MemoKey {
+    String pack_key;
+    StringView stored;
+};
+
+// Store unlinked instructions. The linker still chooses the layout and
+// resolves every address, including both halves of ADRP + ADD pairs.
+String encode_code(const FuncCode& fc, const CodeRefs& refs) {
+    if (!fc.code_words.empty()) return {};
+    String out;
+    code_put(out, fc.a.pos());
+    out.append(reinterpret_cast<const char*>(fc.a.code.data()), fc.a.pos());
+    code_put(out, fc.data.size());
+    for (const DataFix& d : fc.data) {
+        bool local = !d.is_string && d.index < 0;
+        i32 k = local ? -1 - d.index : (d.is_string ? refs.strings : refs.globals).find(d.index);
+        if (k < 0) return {};
+        code_put(out, d.at | u64(d.kind) << 32 | u64(d.is_string) << 40 | u64(local) << 41);
+        code_put(out, u64(k));
+        code_put(out, u64(d.addend));
+    }
+    for (const CallFix& c : fc.calls) {
+        i32 k = refs.callees.find(c.target);
+        if (k < 0) return {};
+        code_put(out, c.at | u64(k) << 32);
+    }
+    return out;
+}
+
+bool decode_code(StringView in, const CodeRefs& refs, FuncCode& fc, usize locals) {
+    auto get = [&] {
+        u64 word;
+        std::memcpy(&word, in.data(), 8);
+        in.remove_prefix(8);
+        return word;
+    };
+    if (in.size() < 16) return false;
+    u64 bytes = get();
+    if (bytes % 4 || bytes > in.size() - 8) return false;
+    fc.a.code.resize(bytes / 4);
+    if (bytes) std::memcpy(fc.a.code.data(), in.data(), bytes);
+    in.remove_prefix(bytes);
+    u64 n = get();
+    if (n > in.size() / 24 || in.size() % 8) return false;
+    fc.data.reserve(n);
+    for (; n; --n) {
+        u64 desc = get(), index = get(), addend = get();
+        bool str = (desc >> 40) & 1, local = (desc >> 41) & 1;
+        auto kind = RelocKind(u8(desc >> 32));
+        const auto& list = (str ? refs.strings : refs.globals).list;
+        if (u32(desc) >= bytes || (desc & 3) || (local ? str || index >= locals : index >= list.size())
+            || (kind != RelocKind::A64AdrPage21 && kind != RelocKind::A64Lo12 && kind != RelocKind::A64MovTpOff32))
+            return false;
+        fc.data.push_back({u32(desc), local ? -1 - i32(index) : list[index], i64(addend), str, kind});
+    }
+    fc.calls.reserve(in.size() / 8);
+    while (!in.empty()) {
+        u64 desc = get();
+        if (u32(desc) >= bytes || (desc & 3) || desc >> 32 >= refs.callees.size()) return false;
+        fc.calls.push_back({u32(desc), refs.callees.list[desc >> 32]});
+    }
+    return true;
+}
+
 }
 
 #if defined(__GNUC__) && !defined(__clang__) && !defined(__FTLC__)
@@ -4550,6 +4616,7 @@ void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool 
 #endif
 struct ExecutableState {
     FuncCode entry;
+    Vec<const Function*> memo_calls;
     i32 tcb = -1;
 };
 #if defined(__GNUC__) && !defined(__clang__) && !defined(__FTLC__)
@@ -4612,9 +4679,14 @@ static void emit_relocate(FuncCode& out, const StartFixups& need, u32 align) {
 void Executable::begin(IR::Module& m) {
     m_ = &m;
     A64Asm& a = s_->entry.a;
+    if (memo_on) collect_memo_calls(m, s_->memo_calls);
     pie_output = target_os_macos || opts_.pie;
     Function* exit_fn = find_function(m, "__ftl_exit");
     s_->tcb = add_tcb_global(m);
+    if constexpr (target_os_macos) {
+        auto slot = find(m.globals, "__ftl_tls_slot", &Global::name);
+        tls_slot = slot == m.globals.end() ? -1 : i32(slot - m.globals.begin());
+    }
     tls_bound = 64;
     for (const IR::Global& g : m.globals)
         if (g.tls) tls_bound += u64{g.size} + g.align;
@@ -4674,12 +4746,50 @@ void Executable::begin(IR::Module& m) {
 
 FuncMemo* func_memo = nullptr;
 void FuncMemo::init() {}
-bool Executable::memo(IR::Function&, int) { return false; }
+
+bool Executable::memo(IR::Function& f, int level) {
+    FuncCodeCache* cc = func_code_cache;
+    if (!cc || f.profiled || f.naked_asm || has_musttail(f) || !f.local_consts.empty()
+        || (m_->asm_fixes && m_->asm_fixes->contains(&f))) return false;
+    auto* p = new MemoPending;
+    if (!p->make(f, *m_, opts_, level, s_->memo_calls, true)) return delete p, false;
+    // Every thread-local access uses this implicit global, absent from IR.
+    if (tls_slot >= 0) p->refs.globals.ordinal(tls_slot);
+    p->pack_key = p->packed(cc->salt);
+    auto it = cc->old.find(p->pack_key);
+    if (it != cc->old.end()) {
+        auto* out = new FuncCode;
+        Vec<Vec<u8>> constants;
+        StringView bytes = it->second;
+        if (unpack_constants(bytes, constants) && decode_code(bytes, p->refs, *out, constants.size())) {
+            ++cc->hits;
+            if (!cc->verify) {
+                out->cached = {std::move(p->pack_key), {}, it->second};
+                f.local_consts = std::move(constants);
+                f.code = out;
+                delete p;
+                return true;
+            }
+            p->stored = it->second;
+        }
+        delete out;
+    }
+    f.memo = p;
+    return false;
+}
 
 void Executable::take(IR::Function& f) {
     auto* code = new FuncCode;
     f.code = code;
     generate(&f, *m_, *code, opts_.optimize, target_os_macos || opts_.debug || opts_.frame_pointer);
+    if (auto* p = static_cast<MemoPending*>(f.memo)) {
+        String now = pack_code(encode_code(*code, p->refs), f);
+        if (p->stored.empty()) ++func_code_cache->misses;
+        else if (p->stored != now) fatal("FTLC_CACHE_VERIFY: the cached code of '{}' differs from its code generated now", f.name);
+        code->cached = {std::move(p->pack_key), std::move(now), {}};
+        delete p;
+        f.memo = nullptr;
+    }
 }
 
 Executable::CodeFacts Executable::code_facts(const IR::Function& f) {
@@ -4728,6 +4838,7 @@ void Executable::write(const char* path) {
         Unique<FuncCode> owned(static_cast<FuncCode*>(m.funcs[k]->code));
         m.funcs[k]->code = nullptr;
         FuncCode& fc = *owned;
+        if (func_code_cache && !fc.cached.key.empty()) func_code_cache->fresh.push_back(std::move(fc.cached));
         if (fc.a.code.empty()) continue;
         u32 al = max<u32>(16, m.funcs[k]->align);
         usize base = (text.size() * 4 + al - 1) & ~usize(al - 1);
