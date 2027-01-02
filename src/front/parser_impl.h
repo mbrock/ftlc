@@ -2593,6 +2593,7 @@ class Parser : TokenCursor, ParseState, SoftState {
         next(), next(), next();
         site_used_ = true;
         SrcLoc at = use_site(loc);
+        if (auto* edit = parse_setup.edit_bodies; edit && edit->capture_folds) edit->columns.insert(at.line);
         const Entry* e = lookup_q(qual_std, interner().intern("source_location"));
         Type* impl = nullptr;
         if (e && e->kind == EntryKind::Type && static_cast<Type*>(e->p)->is_struct() && static_cast<Type*>(e->p)->sd)

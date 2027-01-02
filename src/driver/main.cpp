@@ -288,7 +288,8 @@ struct Options {
     bool native_object = false;
     bool edit = false;
     bool live = false;
-    String live_header;
+    String live_path;
+    bool live_project = false;
     bool c_first = false;
     bool time_phases = false;
     bool time_json = false;
@@ -428,6 +429,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "\tread check, build or quit on stdin (Linux builds require --native-object)\n"
      "--live\tbuild a live host once, then read update commands for body edits (-O0)\n"
      "--live-header=FILE\twatch a C++ header and track callers across inputs (-O0)\n"
+     "--live-project=DIR\twatch C++ sources and included headers under DIR (-O0)\n"
      "--c-first\tparse the C units before C++ so an edit checkpoint can retain both\n"
 #endif
      "-MD, -MMD\talso write make dependencies (.d), as gcc does\n"
@@ -1159,10 +1161,12 @@ Options parse_args(int argc, char** argv) {
 #if (defined(__linux__) || defined(__APPLE__)) && (defined(FTL_OS_MACOS) || defined(FTL_OS_LINUX))
         else if (a == "--edit") o.edit = true;
         else if (a == "--live") o.live = o.edit = true;
-        else if (a.starts_with("--live-header=")) {
-            if (a.size() == 14 || !o.live_header.empty()) option_error("--live-header needs one header");
+        else if (a.starts_with("--live-header=") || a.starts_with("--live-project=")) {
+            usize start = a.find('=') + 1;
+            if (a.size() == start || !o.live_path.empty()) option_error("select one live header or project directory");
             o.live = o.edit = true;
-            o.live_header = canonical_path(a.substr(14));
+            o.live_path = canonical_path(a.substr(start));
+            o.live_project = a.starts_with("--live-project=");
         }
         else if (a == "--c-first") o.c_first = true;
 #endif
@@ -3149,8 +3153,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     if (u.cxx == cpp) by_lang.push_back(std::move(u));
             units->swap(by_lang);
         }
-        if (editing) {
-            if (opt.live_header.empty()) editing->prepare(*units);
+        if (editing && !opt.live_project) {
+            if (opt.live_path.empty()) editing->prepare(*units);
             else {
                 // A shared header may have different macro environments in
                 // different units. Keep the source inputs, but let the real
@@ -3289,7 +3293,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!Ftl::target_is_x64 && x87_long_double) Ftl::fatal("-fx87-long-double: the x87 80-bit type exists on x86-64 only");
 
     LexResult lx;
-    if (editing && opt.live_header.empty()) lx.edit = &editing->input;
+    if (editing && opt.live_path.empty()) lx.edit = &editing->input;
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
     sel.all |= every_header;
     auto [img, img_size] = library_image();
@@ -3326,6 +3330,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     diag_resolve_warning_groups(cxx);
     lex_options.line_map = user_map;
     lex_options.spellings = true;
+    lex_options.live_ranges = editing && editing->channel >= 0;
     if (mixed) {
         Vec<Pair<const char*, const char*>> c_ranges;
         for (usize f = 0; f < plan.begin.size(); ++f) {
@@ -3453,9 +3458,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     parse_setup.syntax_only = opt.syntax_only && lx.plugins_used.empty();
     parse_setup.native_object = opt.native_object;
     if (opt.live) parse_setup.edit_bodies = &editing->live.source;
-    if (!opt.live_header.empty()) {
-        if (!lx.plugins_used.empty()) EditInput::restart("plugins in live header mode");
-        editing->header(opt.live_header, plan, *units, lx);
+    if (!opt.live_path.empty()) {
+        if (!lx.plugins_used.empty()) EditInput::restart("plugins in live mode");
+        editing->watch(opt, plan, *units, lx);
     }
     if (lx.edit) {
         if (!lx.edit->macros || !lx.plugins_used.empty()) EditInput::restart("unsupported inputs");
@@ -3993,10 +3998,13 @@ int main_on_large_stack(int argc, char** argv) {
             option_error("--edit requires source inputs and a build or syntax check");
         EditSession session;
         editing = &session;
-        if (opt.live_header.empty()) session.file = opt.inputs.back();
+        if (opt.live_path.empty()) session.file = opt.inputs.back();
         // No worker pool or arena prefetch thread may be live at fork.
         session.jobs = jobs();
         set_jobs(1);
+        // In project mode even the first source can change. Fork before
+        // reading any input so the fallback always sees a fresh program.
+        if (opt.live_project) session.request(opt);
         Track::recorder = &session.deps;
         // The thread that normally joins this large-stack thread is not
         // present in a request child. Terminate the process, not just it.

@@ -97,6 +97,19 @@ bool EditBodies::evaluate(Vec<Observation>& calls) {
     return true;
 }
 
+bool EditBodies::reimage(Var* g, Image image) {
+    // A local constexpr object may hold a converted or scaled value. Run
+    // its original constructor, never guess a byte offset from the source.
+    LexResult part;
+    Parser p(part, 0, true);
+    Vec<u8> bytes;
+    Vec<Var::Reloc> relocations;
+    if (!p.const_eval_into(image.local, image.init, bytes, &relocations)
+        || !relocations.empty() || bytes.size() != g->cdata().size()) return false;
+    g->data() = std::move(bytes);
+    return true;
+}
+
 bool EditBodies::replay_folds(const Vec<FoldPlan>& slots, Vec<u8>& dirty) {
     LexResult part;
     Parser p(part, 0, true);
@@ -1152,6 +1165,8 @@ struct ConstEval {
         return true;
     }
     i64 var_addr(Var* v) {
+        if (auto* edit = parse_setup.edit_bodies; edit && edit->capture_folds && v->const_agg)
+            edit->evaluated.insert(v);
         if (v->global) {
             taint += v == target;
             Parser::CeHit& hit = p->ce_hits_[eval_hit_slot(v)];

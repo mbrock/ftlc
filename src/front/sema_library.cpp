@@ -4021,6 +4021,8 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
             String shown;
             u32 value = which == 1 ? at.col : presumed_line_file(at, &shown);
             if (which == 2) return str_literal(shown, loc);
+            if (auto* edit = parse_setup.edit_bodies; edit && edit->capture_folds && which == 1)
+                edit->columns.insert(at.line);
             if (auto* edit = parse_setup.edit_bodies; edit && edit->first != SIZE_MAX)
                 edit->observations.push_back({fn_, nullptr, which == 1 ? EditBodies::Column : EditBodies::Line, value});
             return int_lit(value, int_type, loc);

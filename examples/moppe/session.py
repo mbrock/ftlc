@@ -1,4 +1,5 @@
 """On-save FTLC checks, builds and live revisions for Linux and Mac."""
+import os
 from pathlib import Path
 import select
 import subprocess as sp
@@ -7,7 +8,7 @@ import tempfile
 import time
 
 
-def commands(focus, live=False):
+def commands(focus, live=False, manifest=None):
     if not sys.stdin.isatty():
         if live:
             yield 'build'
@@ -19,12 +20,26 @@ def commands(focus, live=False):
     else:
         print(f'Checking {focus} on save. Type build, check or quit.', flush=True)
     last = None
-    while True:
+    paths = [focus]
+    if manifest:
+        started = time.time_ns()
+        yield 'build'
+        paths = [Path(os.fsdecode(path)) for path in manifest.read_bytes().split(b'\0') if path]
+        print(f'Watching {len(paths)} project inputs.', flush=True)
+
+    def stamp(path):
         try:
-            stat = focus.stat()
-            saved = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            s = path.stat()
+            return s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
         except FileNotFoundError:  # An editor may replace the file on save.
-            saved = last
+            return None
+
+    while True:
+        saved = [stamp(path) for path in paths]
+        if manifest and last is None:
+            # The first scan follows the host build. Catch an edit made in
+            # that interval instead of silently accepting it as the baseline.
+            last = [] if any(s is None or s[3] >= started for s in saved) else saved
         if saved != last:
             first = last is None
             last = saved
@@ -59,13 +74,14 @@ def live(focus, compiler, flags, program, prepare, libs=()):
     # session. A second build can never steer a game that is already running.
     runtime = Path(__file__).resolve().parents[1]
     start = time.perf_counter()
+    project = focus.is_dir()
     header = focus.suffix in ('.hh', '.hpp', '.hxx', '.h')
-    sources = prepare() if header else focused_sources(prepare, focus)
+    sources = prepare() if project or header else focused_sources(prepare, focus)
     with tempfile.TemporaryDirectory(dir=program.parent, prefix='.live-') as name:
         folder = Path(name)
         host = folder / 'host'
         helper = runtime / 'live/host.c'
-        mode = f'--live-header={focus}' if header else '--live'
+        mode = f'--live-project={focus}' if project else f'--live-header={focus}' if header else '--live'
         args = [compiler, mode, '--c-first', *flags, f'-I{runtime}', f'-DFTLC_LIVE_DIR="{folder}"']
         if libs:
             args.append('--native-object')
@@ -81,7 +97,8 @@ def live(focus, compiler, flags, program, prepare, libs=()):
                 if p.stdout.readline() != 'ready\n':
                     return 1
                 revision = status = 0
-                for command in commands(focus, live=True):
+                manifest = Path(str(output) + '.inputs') if project else None
+                for command in commands(focus, live=True, manifest=manifest):
                     if command == 'quit':
                         break
                     if command == 'build' and not host.exists():

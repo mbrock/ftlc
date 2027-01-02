@@ -82,18 +82,49 @@ diff from the last save. Skipping a save is fine. Undo resets slots to
 the original functions, even when no new function needs compiling. Work
 per update grows with the number of bodies still different from startup.
 
+## Watch a project
+
+Use `--live-project=DIR` to edit more than one C++ file at a time. The
+compiler watches the actual sources and included headers under `DIR`,
+not every file on disk. It writes their absolute, NUL-separated paths
+to `OUTPUT.inputs` for the watcher. C sources and headers shared with C
+stay fixed. Start a new session to change the input list or build flags.
+
+In Moppe, run `make ftlc FTLC_LIVE=.` and launch the printed executable.
+Try changing a camera distance, a vehicle threshold, then the egg limit
+below. Save without reverting the earlier changes. The next module keeps
+all three edits. Undo just the camera edit and it keeps the other two.
+
+The compiler holds two checkpoints. One precedes the first input read,
+so even the first source can change. The other keeps the typed program
+and a map from selected physical source spans to expressions. For a
+decimal `float` in an eligible source body, FTLC checks the token and
+its neighbours and updates the typed expression in a private worker.
+For a local `constexpr` object, it reruns the original constructor to
+get the new bytes. Macros, other compile-time uses and ambiguous spans
+can send the edit back to the first checkpoint.
+
+In one running Linux Vulkan game, 13 numeric changes to the camera,
+vehicle, travel controls and game tick took **105 ms** at the median
+from request to publication (83 to 118 ms). Each update lowered one to
+five functions. Adding a logging statement took **7.92 s** because the
+compiler parsed the whole program again. These timings exclude watching
+and drawing. For repeated structural changes in one source file, use
+`--live` and its much later parser checkpoint.
+
 ## Edit a shared header
 
 Use `--live-header=path/to/tuning.hh` instead of `--live`. Pass the same
 C++ source files as before. The header must be included by the program.
-There is one editable input per session, but its consumers can live in
-different translation units. The [Moppe client](../moppe/session.py)
-selects this mode for `.hh`, `.hpp`, `.hxx` and `.h` files.
+This restricts edits to one header, but its consumers can live in different
+translation units. The [Moppe client](../moppe/session.py) selects this
+mode for `.hh`, `.hpp`, `.hxx` and `.h` files and project mode for a directory.
 
 Try the two-file example after building the compiler above:
 
 ```bash
 python3 -B examples/live/dependencies.py 1000 21
+python3 -B examples/live/dependencies.py --project 1000 21
 ```
 
 The example calls `colour(7)` at compile time in 1,000 functions. Change
@@ -128,7 +159,7 @@ There are three outcomes on a save:
    error also leaves the previous revision running. Undo or fix the edit
    to continue without restarting.
 
-The fast path deliberately accepts a narrow syntax: a direct decimal
+The integer fast path deliberately accepts a narrow syntax: a direct decimal
 `constexpr int` initializer or a single-line return expression in an
 eligible scalar function. Replacement expressions can use integer
 literals, parameters, parentheses and `+ - * / %`. A macro, a new name
@@ -142,7 +173,7 @@ publication, loading and validation of every answer. It excludes file
 watching and rendering. The `reparse` control makes the same change as
 `changed` and adds a trailing comment to force a full frontend pass.
 
-To try a real header, use [Moppe's live branch](https://github.com/mbrock/moppe/tree/experiment/ftlc-live)
+To try a real header, use [Moppe's live branch](https://github.com/mbrock/moppe/tree/experiment/ftlc-loop)
 with `FTLC_ROOT` set to this fork's checkout containing `build/ftlc`:
 
 ```bash

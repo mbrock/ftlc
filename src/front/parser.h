@@ -39,6 +39,12 @@ struct EditBodies {
     UnorderedMap<Var*, Func*> literals;
     // Keep operand provenance only while constructing a typed checkpoint.
     bool capture_folds = false;
+    UnorderedMap<Expr*, usize> float_literals;
+    UnorderedSet<u32> columns;
+    struct Image { Var* local; Expr* init; };
+    UnorderedMap<Var*, Image> images;
+    UnorderedSet<Var*> evaluated;
+    static bool reimage(Var* g, Image image);
     UnorderedMap<Expr*, Expr*> folds;
     struct FoldPlan {
         Vec<Pair<Expr*, Expr*>> order;

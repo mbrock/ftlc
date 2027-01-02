@@ -4576,6 +4576,8 @@ struct Preprocessor {
         }
         if (lx.macro_at.empty() || lx.macro_at.back().line != t.line || lx.macro_at.back().col != t.col)
             lx.macro_at.push_back(t.loc());
+        if (lex_options.live_ranges && m.function_like && k < seq.size() && seq[k].line != t.line)
+            lx.multiline_macros.emplace_back(t.line, seq[k].line);
         usize before = dst->size();
         expand(t, m, t.sym, args);
         give_args();
@@ -5159,6 +5161,7 @@ struct Preprocessor {
         Vec<u8> main_lines;
         Vec<LexResult::LineMark> line_marks;
         Vec<SrcLoc> macro_at;
+        Vec<Pair<u32, u32>> multiline_macros;
         Vec<u64> weak;
         Vec<Diagnostic> reports;
         Vec<Pair<StringView, u64>> names;
@@ -5240,6 +5243,7 @@ struct Preprocessor {
             pf.line_alias.clear(), pf.taken.clear(), pf.order.clear(), pf.pushed.clear(), pf.out_at.clear();
             pf.main_lines->clear();
             lx.line_marks.clear(), lx.macro_at.clear(), lx.pasted_syms.clear(), lx.weak_vars.clear();
+            lx.multiline_macros.clear();
             exc_coro_body = exc_lib_body = false;
             macros.show_text(false);
         }
@@ -5296,6 +5300,7 @@ struct Preprocessor {
         o.line_alias.swap(pf.line_alias), o.taken.swap(pf.taken), o.pushed.swap(pf.pushed), o.out_at.swap(pf.out_at);
         o.main_lines.swap(*pf.main_lines);
         o.line_marks.swap(lx.line_marks), o.macro_at.swap(lx.macro_at), o.pasted.swap(lx.pasted_syms);
+        o.multiline_macros.swap(lx.multiline_macros);
         o.weak.assign(lx.weak_vars.begin(), lx.weak_vars.end());
         o.coro = exc_coro_body, o.lib = exc_lib_body;
         o.first_name = trial_names->base, o.names.swap(trial_names->names);
@@ -5320,6 +5325,7 @@ struct Preprocessor {
         pf.main_lines->insert(pf.main_lines->end(), o.main_lines.begin(), o.main_lines.end());
         for (LexResult::LineMark& m : o.line_marks) m.from += dl, lx.line_marks.push_back(std::move(m));
         for (SrcLoc at : o.macro_at) lx.macro_at.push_back({at.line + dl, at.col});
+        for (auto [a, b] : o.multiline_macros) lx.multiline_macros.emplace_back(a + dl, b + dl);
         for (u32 s : o.pasted) lx.pasted_syms.push_back(name(s));
         for (u64 w : o.weak) lx.weak_vars.insert(w >> 32 << 32 | name(u32(w)));
         exc_coro_body |= o.coro, exc_lib_body |= o.lib;

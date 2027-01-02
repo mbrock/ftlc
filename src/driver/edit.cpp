@@ -59,64 +59,94 @@ struct EditSession {
         at->src.append(2049, '\n');
     }
 
-    void header(const String& path, const IncludePlan& plan, const Vec<Unit>& units, const Ftl::LexResult& lx) {
+    void watch(const Options& opt, const IncludePlan& plan, const Vec<Unit>& units, const Ftl::LexResult& lx) {
         using namespace Ftl;
-        if (any_of(units, [&](const Unit& u) { return u.path == path; }))
-            EditInput::restart("select an included header, not a source input");
-        for (u32 f : plan.pushed) {
-            if (canonical_path(plan.paths[f]) != path) continue;
-            if (!plan.search_cxx[plan.search_of[f]]) EditInput::restart("header shared with C");
-            live.headers.insert(plan.paths[f]);
+        const String& root = opt.live_path;
+        const String prefix = root == "/" ? root : root + '/';
+        StringSet c_files;
+        UnorderedMap<String, String> names;
+        auto record = [&](const String& name, const String& path, bool cxx) {
+            if (!cxx) c_files.insert(path);
+            else if (opt.live_project ? path.starts_with(prefix) : path == root) names[name] = path;
+        };
+        for (const Unit& u : units) {
+            if (!opt.live_project && u.path == root) EditInput::restart("select an included header, not a source input");
+            record(u.shown, u.path, u.cxx);
         }
-        if (live.headers.empty()) EditInput::restart("live header was not included");
+        for (u32 f : plan.pushed)
+            record(plan.paths[f], canonical_path(plan.paths[f]), plan.search_cxx[plan.search_of[f]]);
         if (deps.uncacheable) EditInput::restart(deps.uncacheable);
-        // Compare the preprocessor's bytes with the physical edit buffer
-        // below. Recording the second read would compare the optional stat
-        // shortcut too, which appears once the file is a second old.
         Track::recorder = nullptr;
-        // Directives can change layouts or other units without leaving any
-        // tokens at their own site. Freeze them, including the include guard.
-        const String& text = live.header_text = read_source(path.c_str());
-        if (text.contains("_Pragma") || text.contains("__pragma") || text.contains("__attribute__")
-            || text.contains("\\\n") || text.contains("\\\r\n") || text.contains("%:"))
-            EditInput::restart("pragma, attribute or splice in live header");
-        for (StringView rest(text); !rest.empty();) {
-            usize n = rest.find('\n');
-            StringView line = rest.substr(0, n);
-            if (line.contains('#')) {
-                if (line.contains("pragma") && !line.starts_with("#pragma once"))
-                    EditInput::restart("unsupported pragma in live header");
-                live.inputs.field(line);
-            }
-            if (n == StringView::npos) break;
-            rest.remove_prefix(n + 1);
-        }
+        // Sort physical reads: the preprocessor can visit headers in parallel.
+        // Only the selected C++ inputs may change. Keep everything else,
+        // including headers shared with C, in the immutable host signature.
         Vec<Pair<String, String>> reads;
-        String digest = hash128(text).hex();
-        bool matched = false;
-        for (const auto& e : deps.entries) {
-            if (e.kind != Track::Read) continue;
-            String hash = e.value.substr(0, e.value.find('@'));
-            if (e.path != path && !live.headers.contains(e.path)) reads.emplace_back(e.path, std::move(hash));
-            else if (hash != digest) EditInput::restart("header changed while it was read");
-            else matched = true;
-        }
-        if (!matched) EditInput::restart("no recorded read for live header");
+        for (const auto& e : deps.entries)
+            if (e.kind == Track::Read) reads.emplace_back(e.path, e.value);
         sort(reads);
-        for (const auto& [name, hash] : reads) live.inputs.field(name).field(hash);
+        String manifest;
+        for (const auto& [name, value] : reads) {
+            usize at = value.find('@');
+            StringView hash = StringView(value).substr(0, at);
+            live.inputs.field(name);
+            auto it = names.find(name);
+            if (it == names.end() || c_files.contains(it->second)) {
+                live.inputs.field(hash);
+                continue;
+            }
+            const String& path = it->second;
+            live.inputs.field(path);
+            if (!live.watched.contains(path)) manifest += path + '\0';
+            // Do not replace the preprocessor's observation with this read:
+            // the file may have changed (or just aged past the stat cutoff).
+            String text = read_source(path.c_str());
+            if (hash128(text).hex() != hash) EditInput::restart("live input changed while it was read");
+            // A pragma or line splice can change a layout without leaving
+            // an expanded token at the site. Treat such files as read-only.
+            bool safe = !text.contains("_Pragma") && !text.contains("__pragma") && !text.contains("__attribute__")
+                        && !text.contains("\\\n") && !text.contains("\\\r\n") && !text.contains("%:");
+            for (StringView rest(text); !rest.empty();) {
+                usize n = rest.find('\n');
+                StringView line = rest.substr(0, n);
+                if (line.contains('#')) {
+                    if (line.contains("pragma") && !line.starts_with("#pragma once")) safe = false;
+                    live.inputs.field(line);
+                }
+                if (n == StringView::npos) break;
+                rest.remove_prefix(n + 1);
+            }
+            if (!safe) {
+                if (!opt.live_project) EditInput::restart("pragma, attribute or splice in live header");
+                live.inputs.field(hash);
+                continue;
+            }
+            if (!live.watched.contains(path)) {
+                live.watched[path] = live.files.size();
+                live.files.push_back({path, std::move(text), at == String::npos ? String{} : value.substr(at + 1)});
+            }
+            live.watched[name] = live.watched.at(path);
+        }
+        if (live.files.empty()) EditInput::restart("no editable C++ inputs in the selection");
+        if (opt.live_project && !live.link.revision)
+            write_output_file((opt.output + ".inputs").c_str(), {manifest}, false);
         // A macro argument can be duplicated, pasted or stringified, even
         // when it looks like a standalone declaration on the next line.
-        // Keep normal header replay, but do not skip preprocessing here.
         if (channel >= 0) {
+            for (const Unit& u : units)
+                if (live.watched.contains(u.path)) live.files[live.watched.at(u.path)].main = true;
             for (SrcLoc at : lx.macro_at) {
                 const char* name;
                 u32 line;
-                if (diag_line_file(at.line, &name, &line) && live.headers.contains(name)) {
-                    live.header_text.clear();
-                    break;
-                }
+                if (diag_line_file(at.line, &name, &line) && live.watched.contains(name))
+                    live.files[live.watched.at(name)].macros.insert(line);
             }
-            live.source.capture_folds = !live.header_text.empty();
+            for (auto [a, b] : lx.multiline_macros) {
+                const char* name;
+                u32 line;
+                if (diag_line_file(a, &name, &line) && live.watched.contains(name))
+                    live.files[live.watched.at(name)].main = false;
+            }
+            live.source.capture_folds = true;
         }
     }
 
@@ -124,8 +154,7 @@ struct EditSession {
         using namespace Ftl;
         for (const Track::Entry& e : deps.entries) {
             if (e.kind == Track::Read && e.path == file) continue;
-            if (!live.headers.empty() && (e.kind == Track::Read || e.kind == Track::Probe)
-                && (e.path == file || live.headers.contains(e.path))) continue;
+            if ((e.kind == Track::Read || e.kind == Track::Probe) && live.watched.contains(e.path)) continue;
             usize at = e.kind == Track::Read ? e.value.find('@') : String::npos;
             if (at != String::npos && Track::stat_sig(e.path.c_str(), false) == StringView(e.value).substr(at + 1))
                 continue;
@@ -157,12 +186,11 @@ struct EditSession {
         using namespace Ftl;
         if (channel < 0) return false;
         live.retain_leaves(prog);
-        if (live.leaves.empty()) {
+        if (none_of(live.files, [](const auto& input) { return !input.leaves.empty(); })) {
             close(channel);
             set_jobs(jobs);
             return false;
         }
-        file = opt.live_header;
         for (usize k = 0; k < prog.globals.size(); ++k) prog.globals[k]->id = i32(k);
         for (;;) {
             pid_t pid = Run::fork_child();
@@ -174,7 +202,7 @@ struct EditSession {
                 // Fragment parsers must not inherit the whole program's
                 // language boundaries, unit visibility or observation sink.
                 auto saved = exchange(parse_setup, ParseSetup{});
-                if (!live.replay(read_source(file.c_str()), prog, lo)) _exit(reparse);
+                if (!live.replay(prog, lo)) _exit(reparse);
                 parse_setup = saved;
                 opt.output += ".update";
                 return true;
@@ -233,7 +261,7 @@ struct EditSession {
                 }
             }
             int pair[2];
-            bool offer = !opt.live_header.empty() && pack_fd >= 0 && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+            bool offer = !opt.live_path.empty() && pack_fd >= 0 && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
             pid_t pid = Run::fork_child();
             if (!pid) {
                 if (channel >= 0) close(channel), channel = -1;
@@ -243,7 +271,7 @@ struct EditSession {
                 if (update) opt.output += ".update";
                 if (!opt.live && !opt.syntax_only && (pack_fd >= 0 || !pack.empty())) Backend::func_code_cache = &funcs;
                 validate();
-                if (!opt.live_header.empty()) return {};
+                if (!opt.live_path.empty()) return {};
                 String fresh = read_source(file.c_str());
                 if (!fresh.starts_with(prefix)) EditInput::restart("include prologue");
                 fresh.erase(0, prefix.size());

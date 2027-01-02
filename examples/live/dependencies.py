@@ -11,9 +11,12 @@ from time import perf_counter
 
 here = Path(__file__).resolve().parent
 mac = sys.platform == 'darwin'
+project = '--project' in sys.argv
+if project:
+    sys.argv.remove('--project')
 count = int(sys.argv[1]) if len(sys.argv) > 1 else 4
 rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-assert 2 <= count <= 4000 and rounds > 0
+assert 2 <= count <= 10000 and rounds > 0
 original = '''#pragma once
 inline constexpr int capacity = 6;
 constexpr int adjust(int x) { return x+capacity; }
@@ -34,6 +37,8 @@ with tempfile.TemporaryDirectory() as tmp:
     header.write_text(original)
     callers = [f'int f{i}() {{ constexpr int v=colour(7); return v+{i}; }}\n' for i in range(count)]
     a.write_text('''#include "shared.hh"
+struct Scale { float v; constexpr Scale(float x) : v(2*x+1) {} };
+int scale(int n) { constexpr Scale s(1.5f); return int(s.v*n); }
 int left() { const int limit=capacity; return limit+2; }
 int nested() { constexpr int v=outer(5); return v; }
 int folded() { constexpr int v=shade(5); return (v*3+4)%10; }
@@ -43,6 +48,8 @@ int test() { return __builtin_constant_p(probe(0)); }
 #include "host.hh"
 #include <cstdio>
 int left(); int nested(); int folded(); int test();
+int scale(int);
+int tune(int n) { return int(n*2.5f) + int(n*-0.f); }
 int right() { constexpr int v=residue(1); return v*3; }
 ''' + ''.join(callers[1::2]) + ''.join(f'int f{i}();\n' for i in range(0, count, 2)) + '''
 int main() {
@@ -50,6 +57,7 @@ int main() {
     while (getchar() != EOF) {
         ftl::live::poll();
         printf("%d %d %d %d %d %d %d", ++turns, left(), right(), nested(), folded(), test(), gap());
+        printf(" %d %d", scale(7), tune(11));
 ''' + ''.join(f'        printf(" %d", f{i}());\n' for i in range(count)) + '''
         puts(""); fflush(stdout);
     }
@@ -57,7 +65,8 @@ int main() {
 ''')
     host = out / 'host'
     obj = host if mac else out / 'host.o'
-    args = [os.environ['FTLC'], f'--live-header={header}', '-std=c++23', '-O0',
+    mode = f'--live-project={out}' if project else f'--live-header={header}'
+    args = [os.environ['FTLC'], mode, '-std=c++23', '-O0',
             f'-DFTLC_LIVE_DIR="{out}"', f'-I{here}', a, b, '-o', obj]
     if mac:
         sp.run(['cc', '-dynamiclib', here / 'host.c', '-o', out / 'loader.dylib'], check=True)
@@ -79,26 +88,31 @@ int main() {
 
         assert cc.stdout.readline() == 'ready\n', log.read_text()
         request('build')
+        if project:
+            paths = Path(str(obj) + '.inputs').read_bytes().split(b'\0')
+            assert set(paths) == {os.fsencode(a), os.fsencode(b), os.fsencode(header), b''}, paths
         if not mac:
             sp.run(['cc', obj, here / 'host.c', '-pthread', '-ldl', '-lm', '-o', host], check=True)
         with sp.Popen([host], stdin=sp.PIPE, stdout=sp.PIPE, stderr=err, text=True) as game:
             revision = 0
 
-            def turn(value=11, left=8, right=6, nested=2, folded=0, probe=0, gap=2):
+            def turn(value=11, left=8, right=6, nested=2, folded=0, probe=0, gap=2, scale=28, tune=27):
                 game.stdin.write('.')
                 game.stdin.flush()
                 assert select.select([game.stdout], [], [], 5)[0], 'host stopped responding'
                 got = list(map(int, game.stdout.readline().split()))
-                expected = [revision+1, left, right, nested, folded, probe, gap, *range(value, value+count)]
+                expected = [revision+1, left, right, nested, folded, probe, gap, scale, tune, *range(value, value+count)]
                 assert got == expected, (got[:12], expected[:12], log.read_text()[-1000:])
 
-            def update(old, new, lowered=None, status=0, suffix=''):
+            def update(old, new, lowered=None, status=0, suffix='', retained=False):
                 global revision
                 revision += 1
                 header.write_text(original.replace(old, new) + suffix)
                 elapsed, notes = request('update', status)
                 if status:
                     return
+                if retained:
+                    assert 'retained typed program' in notes, notes
                 if lowered is not None:
                     assert re.search(rf'\b{lowered} functions? lowered', notes), notes
                 image, delta = out / str(revision), Path(str(obj) + '.update')
@@ -135,6 +149,25 @@ int main() {
             turn(left=11, right=0)
             update('1%x', 'x+1', 1)  # The previously failed probe now succeeds.
             turn(probe=1)
+            if project:
+                # A partial undo must keep the other file's change, even
+                # after a compile error and a rejected layout change.
+                first, second = a.read_text(), b.read_text()
+                a.write_text(first.replace('1.5f', '2.25f'))
+                b.write_text(second.replace('2.5f', '.75f').replace('-0.f', '-1.5f'))
+                update('capacity = 6', 'capacity = 9', 4, retained=True)
+                turn(left=11, right=0, scale=38, tune=-8)
+                b.write_text(second.replace('2.5f', 'missing'))
+                update('x+4', 'x+5', status=1)
+                turn(left=11, right=0, scale=38, tune=-8)
+                b.write_text(second)
+                update('x+2', 'x+3', status=3)
+                turn(left=11, right=0, scale=38, tune=-8)
+                update('x+4', 'x+4', 1, retained=True)
+                turn(scale=38)
+                a.write_text(first)
+                update('x+4', 'x+4', 0, retained=True)
+                turn()
             update('x+__COUNTER__', 'x+1')  # Affects the following function too.
             turn(gap=1)
             a.write_text(a.read_text() + '\nint unrelated;\n')

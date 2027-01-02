@@ -50,8 +50,11 @@ void LiveLink::link(LinkImage& img, IR::Module& m) {
                 data(A64AdrPage21, state, 0, 0x90000010);
                 data(A64Lo12, state, 0, 0x91000210); // add x16, x16, :lo12:state
                 word(0xc8dffe10); // ldar x16, [x16]
-                word(0xb4000090); // cbz x16, original
-                word(0xf9400210 | u32(k) << 10);
+                word(k < 4096 ? 0xb4000090 : 0xb40000b0); // cbz x16, original
+                // LDR scales its 12-bit offset by eight. Address the next
+                // banks with ADD x16, x16, #(bank*8), lsl #12.
+                if (k >= 4096) word(0x91400210 | u32(k >> 12) << 13);
+                word(0xf9400210 | u32(k & 4095) << 10);
                 word(0xb4000050); // cbz x16, original
                 word(0xd61f0200); // br x16
                 if (i64(pos()) - body > (1 << 27)) fatal("--live: gate outside branch range");

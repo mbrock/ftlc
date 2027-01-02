@@ -3078,6 +3078,9 @@ Expr* Parser::number_literal() {
             e->ty = (t.suffix & SufFloat) ? float32_type : (t.suffix & SufUnsigned) ? float32x_type : float64_type;
         e->fval = (t.suffix & SufFloat) ? f64(f32(t.fval)) : t.fval;
         if (imag) return cplx_const(0, e->fval, t.suffix & SufFloat, loc);
+        if (auto* edit = parse_setup.edit_bodies; edit && edit->capture_folds && cxx() && fn_
+            && pos_ > edit->first && t.suffix == SufFloat && !is(Tok::Ident))
+            edit->float_literals.emplace(e, pos_ - 1 - edit->first);
         return udl_suffix(e, loc);
     }
     if (t.suffix & SufChar8) return udl_suffix(int_lit(t.ival & 255, cxx() ? char8_type : uchar_type, loc), loc);

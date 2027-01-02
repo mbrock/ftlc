@@ -2660,6 +2660,8 @@ void Parser::finish_local(const LocalDeclarator& ld) {
                 v->is_const = true;
                 if (!ty->sd->polymorphic && ty->sd->vbases.empty() && (!full_dtor(ty) || v->crelocs().empty())) {
                     Var* g = constexpr_image_of_[v] = constant_object(ty, v->data(), v->relocs(), dloc);
+                    if (auto* edit = parse_setup.edit_bodies; edit && edit->capture_folds && edit->literals.contains(g))
+                        edit->images.emplace(g, EditBodies::Image{v, d->expr});
                     d->expr = bin(ExprKind::Assign, ty, var_ref(v, dloc), var_ref(g, dloc));
                 }
             } else if (!full_dtor(ty)) {

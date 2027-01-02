@@ -231,6 +231,7 @@ struct LexResult {
     using LineMark = Ftl::LineMark;
     Vec<LineMark> line_marks;
     Vec<SrcLoc> macro_at;
+    Vec<Pair<u32, u32>> multiline_macros;
     struct AttrRec {
         u32 at = 0;
         u16 fn = 0;
@@ -377,6 +378,7 @@ struct LexOptions {
     bool hardened = false;
     bool spellings = false;
     bool plugin_trace = false;
+    bool live_ranges = false;
     const Vec<u8>* unit_langs = nullptr;
     Vec<Pair<const char*, const char*>> c_ranges;
     const Vec<LineMapEntry>* line_map = nullptr;

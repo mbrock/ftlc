@@ -13,8 +13,22 @@ struct Build {
     Vec<Pair<usize, usize>> closures;
     Hash128 declarations;
     Hasher inputs;
-    StringSet headers;
-    String header_text;
+    struct Leaf {
+        usize begin, end, index;
+        SrcLoc loc;
+        bool function;
+        Expr* number = nullptr;
+        Var* image = nullptr;
+    };
+    struct File {
+        String path, text, signature;
+        bool main = false;
+        UnorderedSet<u32> macros;
+        Vec<usize> lines;
+        Vec<Leaf> leaves;
+    };
+    UnorderedMap<String, usize> watched;
+    Vec<File> files;
     UnorderedMap<Func*, IR::Function*> symbols;
     Vec<IR::Function*> functions, getters;
     Vec<u64> index;
@@ -102,7 +116,7 @@ struct Build {
             if (!v.users.empty() && v.bits != u64(use.result)) EditInput::restart("inconsistent constexpr result");
             v.bits = u64(use.result);
             v.users.insert(edge);
-            if (use.callee && !link.revision && !headers.empty()) v.reads.push_back({use.user, use.folded});
+            if (use.callee && !link.revision && !watched.empty()) v.reads.push_back({use.user, use.folded});
         }
         usize affected = 0;
         auto invalidate = [&](u64 edge) {
@@ -131,10 +145,10 @@ struct Build {
 
     void scan(Program& prog, IR::LowerOptions& opts) {
         auto selected = [&](usize at) {
-            if (headers.empty()) return true;
+            if (watched.empty()) return true;
             const char* file;
             u32 line;
-            return diag_line_file(source.tokens[at].line, &file, &line) && headers.contains(file);
+            return diag_line_file(source.tokens[at].line, &file, &line) && watched.contains(file);
         };
         // A namespace constant with storage observable by the host cannot
         // change. For purely folded integers the users own the emitted bits.
@@ -172,7 +186,7 @@ struct Build {
         };
         Hasher outside = inputs;
         UnorderedSet<Func*> consumers;
-        if (!headers.empty())
+        if (!watched.empty())
             for (const auto& use : source.observations)
                 if (use.callee || use.mode == EditBodies::Constant) consumers.insert(use.user);
         usize cursor = 0;
@@ -262,7 +276,7 @@ struct Build {
         Vec<u8> dirty(bodies.size());
         if (!link.revision) {
             if (bodies.empty()) EditInput::restart("no editable bodies or consumers in the selected input");
-            if (bodies.size() > 4096) fatal("--live: too many live definitions");
+            if (bodies.size() > 1u << 21) fatal("--live: too many live definitions");
         } else {
             if (index[3] != prog.funcs.size() || index[4] != prog.globals.size())
                 EditInput::restart("set of functions or globals changed; rebuild the live host");
@@ -297,12 +311,11 @@ struct Build {
     // A second checkpoint keeps the typed program. Follow runtime reads
     // back through simple arithmetic, but never through a layout, a template
     // argument or a fold for which the operands were discarded.
-    struct Leaf { usize begin, end, index; SrcLoc loc; bool function; };
-    Vec<Leaf> leaves;
     Vec<EditBodies::FoldPlan> folds;
     struct RuntimeReads {
         const EditBodies* source;
         EditBodies::FoldPlan* plan;
+        Vec<Pair<Expr*, Var*>>* numbers = nullptr;
         UnorderedSet<Expr*> found;
         UnorderedMap<Expr*, Var*> initializers;
         UnorderedMap<Var*, Vec<Expr*>> copies;
@@ -310,7 +323,15 @@ struct Build {
             if (!s) return;
             // The parser can keep the initializer *and* substitute copies
             // of its result elsewhere, including in discarded branches.
-            if (s->kind == StmtKind::Decl && s->var && (s->var->is_const || s->var->const_init || s->var->const_agg)) {
+            if (s->kind == StmtKind::Decl && s->var && (s->var->const_init || s->var->const_agg || (!numbers && s->var->is_const))) {
+                if (numbers && s->var->const_agg && s->expr && s->expr->kind == ExprKind::Assign
+                    && s->expr->b->kind == ExprKind::Var) {
+                    Var* g = s->expr->b->var;
+                    auto it = source->images.find(g);
+                    if (it != source->images.end() && it->second.local == s->var
+                        && !source->evaluated.contains(g) && !source->evaluated.contains(s->var))
+                        visit(it->second.init, false, g);
+                }
                 if (s->var->const_init && s->expr && s->expr->kind == ExprKind::Assign) initializers[s->expr->b] = s->var;
                 return;
             }
@@ -321,9 +342,14 @@ struct Build {
             visit(s->else_stmt());
             for (Stmt* c : s->clist()) visit(c);
         }
-        void visit(Expr* e, bool operand = false) {
+        void visit(Expr* e, bool operand = false, Var* image = nullptr) {
             for (; e; e = e->a) {
+                if (numbers && e->kind == ExprKind::Float) {
+                    if (source->float_literals.contains(e)) numbers->emplace_back(e, image);
+                    return;
+                }
                 if (e->kind == ExprKind::Int) {
+                    if (numbers) return;
                     if (plan && !operand) plan->outputs.emplace_back(e, e->ival);
                     if (!found.insert(e).second) return;
                     if (!plan) return;
@@ -336,17 +362,27 @@ struct Build {
                     return;
                 }
                 if (e->kind != ExprKind::Call) {
-                    visit(e->b);
-                    visit(e->third());
-                    visit(e->body_stmt());
+                    visit(e->b, false, image);
+                    visit(e->third(), false, image);
+                    if (!image) visit(e->body_stmt());
                 }
-                for (Expr* a : e->cargs()) visit(a);
+                for (Expr* a : e->cargs()) visit(a, false, image);
             }
         }
     };
 
+    // An edit may change decimal digits and the position of the dot, but
+    // must still be a single float token with the same two neighbours.
+    static usize float_length(StringView text) {
+        usize dot = text.find_first_not_of("0123456789");
+        if (dot == StringView::npos || text[dot] != '.') return 0;
+        usize n = text.find_first_not_of("0123456789", dot + 1);
+        if (n == StringView::npos || n < 2 || n > 32 || text[n] != 'f') return 0;
+        return n + 1;
+    }
+
     void retain_leaves(Program& prog) {
-        if (header_text.empty()) return;
+        if (files.empty()) return;
         UnorderedMap<u32, usize> mentions;
         for (const auto& [q, v] : values)
             if (q[0] == EditBodies::Constant) mentions[prog.globals[q[1]]->name] = 0;
@@ -354,9 +390,11 @@ struct Build {
             for (const Token& t : source.tokens)
                 if (t.kind == Tok::Ident)
                     if (auto i = mentions.find(t.sym); i != mentions.end()) ++i->second;
-        Vec<usize> lines{0};
-        for (usize i = 0; i < header_text.size(); ++i)
-            if (header_text[i] == '\n') lines.push_back(i + 1);
+        for (File& input : files) {
+            input.lines.push_back(0);
+            for (usize i = 0; i < input.text.size(); ++i)
+                if (input.text[i] == '\n') input.lines.push_back(i + 1);
+        }
         UnorderedMap<Func*, usize> slots;
         for (usize j = 0; j < definitions.size(); ++j) slots[definitions[j]] = j;
         UnorderedMap<Func*, EditBodies::Body> spans;
@@ -364,6 +402,29 @@ struct Build {
             auto [f, begin, end] = body;
             if (!slots.contains(f)) continue;
             spans[f] = body;
+            if (f->constexpr_kind == 1 && !source.float_literals.empty()) {
+                Vec<Pair<Expr*, Var*>> numbers;
+                RuntimeReads reads{&source, nullptr, &numbers};
+                reads.visit(f->body);
+                for (auto [e, image] : numbers) {
+                    usize k = source.float_literals.at(e);
+                    if (k <= begin || k >= end) continue;
+                    const Token& t = source.tokens[k];
+                    const char* file;
+                    u32 line;
+                    if (t.kind != Tok::FloatLit || t.suffix != SufFloat || t.line != e->loc.line || t.col != e->loc.col
+                        || f64(f32(t.fval)) != std::abs(e->fval) || !t.col || source.columns.contains(t.line)
+                        || !diag_line_file(t.line, &file, &line) || !watched.contains(file) || !line) continue;
+                    File& input = files[watched.at(file)];
+                    if (!input.main || input.macros.contains(line) || line > input.lines.size()) continue;
+                    usize at = input.lines[line - 1] + t.col - 1;
+                    StringView text(input.text);
+                    if (!at || at >= text.size() || StringView(" \t\n(<>=+-*/!,?:{[").find(text[at - 1]) == StringView::npos) continue;
+                    usize n = float_length(text.substr(at));
+                    if (!n || at + n >= text.size() || StringView(" \t\n\r,;:)]}+-*/<>=!?&|").find(text[at + n]) == StringView::npos) continue;
+                    input.leaves.push_back({at, at + n, slots.at(f), t.loc(), false, e, image});
+                }
+            }
             if (!source.pure.contains(f) || f->ty->base->kind != TypeKind::Int || end < begin + 5
                 || source.tokens[begin + 1].kind != Tok::KwReturn || source.tokens[end - 2].kind != Tok::Semi
                 || any_of(f->params, [](Var* v) { return !v->name || v->ty->kind != TypeKind::Int; })) continue;
@@ -372,11 +433,13 @@ struct Build {
             const char* file;
             u32 line;
             if (t.line != semi.line || semi.col <= t.col || !t.col || !diag_line_file(t.line, &file, &line)
-                || !headers.contains(file) || !line || line > lines.size()) continue;
+                || !watched.contains(file) || !line) continue;
+            File& input = files[watched.at(file)];
+            const auto& lines = input.lines;
+            if (!input.macros.empty() || line > lines.size()) continue;
             usize at = lines[line - 1] + t.col - 1, stop = lines[line - 1] + semi.col - 1;
-            if (stop >= header_text.size() || header_text[stop] != ';' || !at
-                || (header_text[at - 1] != ' ' && header_text[at - 1] != '\t')) continue;
-            StringView text(header_text);
+            StringView text(input.text);
+            if (stop >= text.size() || text[stop] != ';' || !at || (text[at - 1] != ' ' && text[at - 1] != '\t')) continue;
             StringView expr = text.substr(at, stop - at);
             const Token& ret = source.tokens[begin + 1];
             if (ret.line != t.line || !ret.col || ret.col + 6 >= t.col || expr.contains('\n')
@@ -401,7 +464,7 @@ struct Build {
             // A shifted column on the rest of this line might be observable.
             StringView tail = text.substr(stop + 1, text.find('\n', stop) - stop - 1);
             if (tail.find_first_not_of(" \t}\r") != StringView::npos) continue;
-            leaves.push_back({at, stop, slots.at(f), t.loc(), true});
+            input.leaves.push_back({at, stop, slots.at(f), t.loc(), true});
         }
         folds.resize(definitions.size());
         UnorderedMap<Func*, RuntimeReads> runtime;
@@ -455,13 +518,16 @@ struct Build {
                 || g->ty->kind != TypeKind::Int || g->ty->bitw || mentions[g->name] != 1 + reads.size()) continue;
             const char* file;
             u32 line;
-            if (!diag_line_file(t.line, &file, &line) || !headers.contains(file) || !line || line > lines.size() || !t.col) continue;
+            if (!diag_line_file(t.line, &file, &line) || !watched.contains(file) || !line || !t.col) continue;
+            File& input = files[watched.at(file)];
+            const auto& lines = input.lines;
+            if (!input.macros.empty() || line > lines.size()) continue;
             // Only a direct, standalone decimal initializer. Match the
             // physical bytes as well as the expanded token; a macro argument
             // could also have been pasted or stringified in another context.
             usize at = lines[line - 1] + t.col - 1;
-            usize stop = header_text.find('\n', lines[line - 1]);
-            StringView text(header_text);
+            StringView text(input.text);
+            usize stop = text.find('\n', lines[line - 1]);
             StringView ln = text.substr(lines[line - 1], stop - lines[line - 1]);
             usize start = ln.find_first_not_of(" \t");
             if (start == StringView::npos || at >= text.size()) continue;
@@ -470,12 +536,32 @@ struct Build {
             String decl = "constexpr int " + String(interner().name(g->name)) + " = ";
             String number = std::to_string(t.ival);
             if (ln != decl + number + ";" || !text.substr(at).starts_with(number + ";")) continue;
-            if (connect(v, reads, true)) leaves.push_back({at, at + number.size(), usize(q[1]), t.loc(), false});
+            if (connect(v, reads, true)) input.leaves.push_back({at, at + number.size(), usize(q[1]), t.loc(), false});
         }
-        sort(leaves, [](const Leaf& a, const Leaf& b) { return a.begin < b.begin; });
+        for (File& input : files) {
+            auto& leaves = input.leaves;
+            sort(leaves, [](const Leaf& a, const Leaf& b) { return a.begin < b.begin; });
+            // The same argument can occur twice in the lowered expression
+            // tree. Keep identical visits once. Leave ambiguous spans in
+            // the immutable text, without disqualifying the rest of the file.
+            usize kept = 0;
+            for (usize i = 0, next; i < leaves.size(); i = next) {
+                const Leaf& a = leaves[i];
+                usize end = a.end;
+                bool unique = true;
+                for (next = i + 1; next < leaves.size() && leaves[next].begin < end; ++next) {
+                    const Leaf& b = leaves[next];
+                    end = std::max(end, b.end);
+                    if (!a.number || a.number != b.number || a.index != b.index || a.image != b.image
+                        || a.begin != b.begin || a.end != b.end) unique = false;
+                }
+                if (unique) leaves[kept++] = a;
+            }
+            leaves.resize(kept);
+        }
     }
 
-    bool replay(StringView fresh, Program& prog, IR::LowerOptions& opts) {
+    bool replay(Program& prog, IR::LowerOptions& opts) {
         Vec<u8> dirty(bodies.size());
         Vec<Func*> affected;
         auto replace = [&](const Value& old, i64 result) {
@@ -489,24 +575,49 @@ struct Build {
             for (Expr* e : old.targets) e->ival = result;
             return true;
         };
-        usize cursor = 0;
-        for (auto [begin, end, k, loc, function] : leaves) {
-            if (begin < cursor || !fresh.starts_with(StringView(header_text).substr(cursor, begin - cursor))) return false;
-            fresh.remove_prefix(begin - cursor);
-            usize stop = fresh.find(';');
-            if (stop == StringView::npos) return false;
-            StringView expression = fresh.substr(0, stop);
-            fresh.remove_prefix(stop);
-            cursor = end;
-            if (expression == StringView(header_text).substr(begin, end - begin)) continue;
-            i64 value = 0;
-            if (!EditBodies::refold(expression, loc, function ? definitions[k] : nullptr, value)) return false;
-            if (function) {
-                dirty[k] = 1;
-                affected.push_back(definitions[k]);
-            } else if (index[global_start + k] || !replace(values.at(Query{EditBodies::Constant, k}), value)) return false;
+        Vec<usize> runtime;
+        UnorderedSet<Var*> images;
+        for (const File& input : files) {
+            if (!input.signature.empty() && Track::stat_sig(input.path.c_str(), false) == input.signature) continue;
+            String contents = read_source(input.path.c_str());
+            if (contents == input.text) continue;
+            StringView fresh(contents), saved(input.text);
+            usize cursor = 0;
+            for (auto [begin, end, k, loc, function, number, image] : input.leaves) {
+                if (begin < cursor || !fresh.starts_with(saved.substr(cursor, begin - cursor))) return false;
+                fresh.remove_prefix(begin - cursor);
+                usize stop = number ? float_length(fresh) : fresh.find(';');
+                if (!stop || stop == StringView::npos) return false;
+                StringView expression = fresh.substr(0, stop);
+                fresh.remove_prefix(stop);
+                cursor = end;
+                if (expression == saved.substr(begin, end - begin)) continue;
+                if (number) {
+                    LexResult raw;
+                    lex_plugin_support(expression, raw.tokens, raw.strings);
+                    if (raw.tokens.size() != 1 || raw.tokens[0].kind != Tok::FloatLit || raw.tokens[0].suffix != SufFloat) return false;
+                    f64 value = f64(f32(raw.tokens[0].fval));
+                    // The parser folds unary minus into the node, even for
+                    // -0.f. The source span contains only the magnitude.
+                    if (std::signbit(number->fval)) value = -value;
+                    if (number->fval == value) continue;
+                    if (image && images.insert(image).second) {
+                        auto original = image->cdata();
+                        if (!EditBodies::reimage(image, source.images.at(image)) || original != image->cdata()) return false;
+                    }
+                    number->fval = value;
+                    runtime.push_back(k);
+                    continue;
+                }
+                i64 value = 0;
+                if (!EditBodies::refold(expression, loc, function ? definitions[k] : nullptr, value)) return false;
+                if (function) {
+                    dirty[k] = 1;
+                    affected.push_back(definitions[k]);
+                } else if (index[global_start + k] || !replace(values.at(Query{EditBodies::Constant, k}), value)) return false;
+            }
+            if (fresh != saved.substr(cursor)) return false;
         }
-        if (fresh != StringView(header_text).substr(cursor)) return false;
         // Follow callee -> scalar parent -> observed call. One evaluation
         // suffices for all consumers with the same mode and arguments.
         UnorderedSet<Func*> seen;
@@ -535,6 +646,9 @@ struct Build {
         // Read both new operands before folding: two independent header
         // values may contribute to a single expression in the same save.
         if (!EditBodies::replay_folds(folds, dirty)) return false;
+        for (Var* g : images)
+            if (!EditBodies::reimage(g, source.images.at(g))) return false;
+        for (usize k : runtime) dirty[k] = 1;
         patch(dirty, opts);
         std::fprintf(stderr, "ftlc: live dependencies: retained typed program, replayed=%zu affected=%zu\n",
                      calls.size(), changed.size());
