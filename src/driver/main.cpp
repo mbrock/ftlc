@@ -285,7 +285,8 @@ struct Options {
     bool native_object = false;
     bool edit = false;
     bool live = false;
-    String fragment;
+    String vertex, fragment;
+    bool graphics() const { return !vertex.empty() || !fragment.empty(); }
     bool c_first = false;
     bool time_phases = false;
     bool time_json = false;
@@ -418,7 +419,9 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-dM\twith -E: print the macros defined at the end\n"
      "-fsyntax-only\tcheck the program, write nothing\n"
 #ifdef FTLC_LIVE_GPU
+     "--vertex=NAME\twrite a SPIR-V vertex module (also works with --edit)\n"
      "--fragment=NAME\twrite a SPIR-V fragment module (also works with --edit)\n"
+     "\twith both, -o BASE writes BASE.vertex.spv and BASE.fragment.spv\n"
 #endif
 #if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
      "--native-object\twrite a host-linkable ELF object for the program\n"
@@ -1153,6 +1156,7 @@ Options parse_args(int argc, char** argv) {
             else option_error("'-x %s': expected c, c++, assembler or assembler-with-cpp", l.c_str());
         } else if (a == "--emit-ir") o.emit_ir = true;
 #ifdef FTLC_LIVE_GPU
+        else if (a.starts_with("--vertex=") && a.size() > 9) o.vertex = a.substr(9);
         else if (a.starts_with("--fragment=") && a.size() > 11) o.fragment = a.substr(11);
 #endif
 #if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
@@ -3439,7 +3443,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!object && !lx.plugins_used.empty())
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
-    parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.syntax_only || !opt.fragment.empty();
+    parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.syntax_only || opt.graphics();
     parse_setup.syntax_only = opt.syntax_only && lx.plugins_used.empty();
     parse_setup.native_object = opt.native_object;
     if (editing) {
@@ -3486,8 +3490,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         return 0;
     }
 #ifdef FTLC_LIVE_GPU
-    if (!opt.fragment.empty()) {
-        LiveGpu::compile(prog.funcs, opt.fragment, opt.output, true);
+    if (opt.graphics()) {
+        LiveGpu::graphics(prog.funcs, opt);
         diag_summary();
         return 0;
     }
@@ -3575,8 +3579,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!dropped_members.empty()) IR::undefined_vars_hook = [] { link_again(*linked, {}); };
     if (opt.live) editing->live.scan(prog, lo);
 #ifdef FTLC_LIVE_GPU
-    if (opt.live && std::getenv("FTLC_GPU_ENTRY"))
-        LiveGpu::compile(editing->live.definitions, std::getenv("FTLC_GPU_ENTRY"), opt.output + ".spv");
+    if (opt.live && std::getenv("FTLC_GPU_ENTRY")) {
+        Func* kernel = LiveGpu::find_entry(editing->live.definitions, std::getenv("FTLC_GPU_ENTRY"));
+        LiveGpu::write_module(opt.output + ".spv", LiveGpu::Module{}.compute(kernel));
+    }
 #endif
     IR::Module mod = IR::lower(prog, lo);
     if (opt.live) editing->live.bind(prog, mod, undefined_uses);
@@ -3862,7 +3868,7 @@ StringView uncached_variable() {
 
 bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache::Config& cfg, Ftl::Hash128& key,
                Ftl::Hash128& pack) {
-    if (!opt.fragment.empty() || opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
+    if (opt.graphics() || opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
         || opt.time_json || opt.plugin_trace || !opt.facts.empty()
         || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty()
         || opt.fix != Ftl::FixMode::Off)
@@ -3976,14 +3982,14 @@ int main_on_large_stack(int argc, char** argv) {
     catch_crashes(opt.inputs);
     if (wp.source_dep_target && opt.deps && opt.input)
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
-    if (!opt.fragment.empty() && (opt.inputs.size() != 1 || !opt.output_set || opt.live || opt.native_object
+    if (opt.graphics() && (opt.inputs.size() != 1 || !opt.output_set || opt.live || opt.native_object
         || opt.assembly || opt.compile_only || opt.emit_ir || opt.preprocess || opt.deps || !opt.libs.empty()))
-        option_error("--fragment needs one source and -o FILE instead of a native build");
+        option_error("shader compilation needs one source and -o FILE instead of a native build");
     if (opt.edit) {
         if (opt.live && (opt.opt_level || opt.syntax_only || opt.link.debug || opt.link.glibc_bridge
                         || !((target_os_linux && target_is_x64) || target_os_macos)))
             option_error("--live needs -O0 without debug info on x64 Linux or Apple Silicon");
-        if (target_os_linux && !opt.native_object && !opt.syntax_only && opt.fragment.empty())
+        if (target_os_linux && !opt.native_object && !opt.syntax_only && !opt.graphics())
             option_error("--edit on Linux requires --native-object or -fsyntax-only");
         if (opt.inputs.empty() || opt.compile_only || opt.assembly
             || opt.preprocess || opt.deps || opt.emit_ir || !opt.libs.empty() || opt.fix != FixMode::Off

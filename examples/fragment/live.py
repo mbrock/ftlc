@@ -19,13 +19,17 @@ args = parser.parse_args()
 ftlc = os.environ.get('FTLC', 'ftlc')
 
 
-def interface(path):
-    # Compare the actual modules, independent of SPIR-V IDs and debug names.
-    info = json.loads(sp.check_output(['spirv-cross', path, '--reflect']))
-    for section in ('inputs', 'outputs', 'separate_images', 'separate_samplers'):
-        for item in info.get(section, []):
-            item.pop('name', None)
-    return info
+def interface(pair):
+    # Varyings belong to the pair. Only the outer interface must match Luv.
+    vert, frag = [json.loads(sp.check_output(['spirv-cross', path, '--reflect'])) for path in pair]
+    for info in (vert, frag):
+        info.pop('types', None)  # internal vertex return record
+        for section in ('inputs', 'outputs', 'separate_images', 'separate_samplers'):
+            for item in info.get(section, []):
+                item.pop('name', None)
+    if vert.pop('outputs', []) != frag.pop('inputs', []):
+        raise ValueError('stage interfaces do not match')
+    return vert, frag
 
 
 def receive(proc, expected):
@@ -46,11 +50,13 @@ def run(work):
     if args.check:
         args.check.mkdir(parents=True, exist_ok=True)
         source.write_text(base)
-    expected = interface(args.shaders / 'tonemap.fragment.spv')
-    pending, live = work / 'pending.spv', work / 'live.spv'
+    stages = ('vertex', 'fragment')
+    expected = interface([args.shaders / f'tonemap.{s}.spv' for s in stages])
+    prefix = work / 'candidate'
+    pair = [work / f'candidate.{s}.spv' for s in stages]
     frame = work / 'frame.tga'
-    driver = [ftlc, '--fragment=tonemap_fragment', f'-I{here}', source, '-o', pending]
-    demo = [args.demo.resolve(), '--shaders', args.shaders, '--live-tonemap', live]
+    driver = [ftlc, '--vertex=tonemap_vertex', '--fragment=tonemap_fragment', f'-I{here}', source, '-o', prefix]
+    demo = [args.demo.resolve(), '--shaders', args.shaders, '--live-tonemap', prefix]
     if args.check:
         demo += ['--native', '--capture', frame]
     pipes = dict(stdin=sp.PIPE, stdout=sp.PIPE, text=True)
@@ -60,7 +66,8 @@ def run(work):
         print(f'FTLC {cc.pid}, NHAL {scene.pid}', flush=True)
 
         def compile_edit():
-            pending.unlink(missing_ok=True)
+            for path in pair:
+                path.unlink(missing_ok=True)
             send(cc, 'build\n')
             result = cc.stdout.readline().strip()
             # Changed include prefixes cannot use this checkpoint. Compile
@@ -71,17 +78,22 @@ def run(work):
                 return 'compile error'
             if result != 'result 0':
                 raise RuntimeError(f'FTLC: {result}')
-            if sp.run(['spirv-val', '--target-env', 'vulkan1.2', pending]).returncode:
-                return 'invalid module'
-            if interface(pending) != expected:
-                return 'interface mismatch'
-            pending.replace(live)
+            for path in pair:
+                if sp.run(['spirv-val', '--target-env', 'vulkan1.2', path]).returncode:
+                    return 'invalid module'
+            try:
+                if interface(pair) != expected:
+                    return 'interface mismatch'
+            except (ValueError, sp.CalledProcessError):
+                return 'invalid interface'
             return 'ok'
 
         def edit():
             start = time.perf_counter()
             result = compile_edit()
             if result == 'ok':
+                # The renderer reads only on command. Don't reuse the paths
+                # until it acknowledges the complete pipeline replacement.
                 send(scene, 'r')
                 result = scene.stdout.readline().strip()
                 if result not in ('reloaded', 'rejected'):
@@ -119,9 +131,14 @@ def run(work):
         if len(set(reference[::4])) < 32:
             raise RuntimeError('empty reference')
         times = []
+        mirror = base.replace('p * 0.5f + 0.5f', 'p * float2{-0.5f, 0.5f} + 0.5f')
         for label, text, want in [
-            ('ftlc', base, 'reloaded'), ('print', poster, 'reloaded'),
-            ('bad', base.replace('c.r', 'c.nonexistent'), 'compile error'),
+            ('ftlc', base, 'reloaded'), ('mirror', mirror, 'reloaded'),
+            ('print', poster, 'reloaded'),
+            ('bad', base.replace('rgb(c)', 'rgb(c.nonexistent)'), 'compile error'),
+            ('bad-lane', base.replace('rgb(c)', 'swizzle(c, 0, 1, 4)'), 'compile error'),
+            ('bad-vertex', base.replace('p * 0.5f', 'gpu_fwidth(p) * 0.5f'), 'compile error'),
+            ('unlinked', base.replace('float2 uv, Texture', 'float2 uv, float extra, Texture'), 'compile error'),
             ('wrong-slot', base.replace('<16>', '<17>'), 'interface mismatch'),
             ('undo', base, 'reloaded'),
         ]:
@@ -132,7 +149,16 @@ def run(work):
             pixels = capture(label)
             if result == 'reloaded':
                 times.append(ms)
-            if label == 'print':
+            if label == 'mirror':
+                # Each row in the capture holds 1280 BGRA pixels.
+                row = 1280 * 4
+                reflected = bytearray(len(pixels))
+                for y in range(0, len(pixels), row):
+                    for c in range(4):
+                        reflected[y+c:y+row:4] = reference[y+c:y+row:4][::-1]
+                if pixels == reference or max(abs(a-b) for a, b in zip(pixels, reflected)) > 1:
+                    raise RuntimeError('vertex-only edit did not mirror the scene')
+            elif label == 'print':
                 printed = pixels
                 if sum(a != b for a, b in zip(printed, reference)) < len(pixels) // 2:
                     raise RuntimeError('edit did not recolor the scene')

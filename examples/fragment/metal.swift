@@ -7,15 +7,6 @@ let device = MTLCreateSystemDefaultDevice()!
 let queue = device.makeCommandQueue()!
 let w = 256, h = 144
 print(device.name, w * h, "pixels")
-let vertex = try device.makeLibrary(source: """
-    #include <metal_stdlib>
-    using namespace metal;
-    struct Out { float4 p [[position]]; float2 uv [[user(locn0)]]; };
-    vertex Out fullscreen(uint i [[vertex_id]]) {
-        float2 uv = float2(i == 1 ? 2 : 0, i == 2 ? 2 : 0);
-        return {float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv};
-    }
-    """, options: nil).makeFunction(name: "fullscreen")!
 
 func texture(_ usage: MTLTextureUsage) -> MTLTexture {
     let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: w, height: h, mipmapped: false)
@@ -35,11 +26,23 @@ for y in 0..<h {
 }
 pattern.withUnsafeBytes { input.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: stride) }
 
-func draw(_ path: String) throws -> [SIMD4<Float>] {
-    let source = try String(contentsOfFile: path, encoding: .utf8)
+func draw(_ name: String, entry: String = "tonemap", vertices: [Float]? = nil) throws -> [SIMD4<Float>] {
+    func stage(_ kind: String) throws -> MTLFunction {
+        let source = try String(contentsOfFile: "\(name).\(kind).metal", encoding: .utf8)
+        return try device.makeLibrary(source: source, options: nil).makeFunction(name: "\(entry)_\(kind)")!
+    }
     let d = MTLRenderPipelineDescriptor()
-    d.vertexFunction = vertex
-    d.fragmentFunction = try device.makeLibrary(source: source, options: nil).makeFunction(name: "tonemap_fragment")!
+    d.vertexFunction = try stage("vertex")
+    d.fragmentFunction = try stage("fragment")
+    if vertices != nil {
+        let layout = MTLVertexDescriptor()
+        for (i, format) in [MTLVertexFormat.float2, .float3, .float4].enumerated() {
+            layout.attributes[i].format = format
+            layout.attributes[i].offset = [0, 8, 20][i]
+        }
+        layout.layouts[0].stride = 36
+        d.vertexDescriptor = layout
+    }
     d.colorAttachments[0].pixelFormat = output.pixelFormat
     let pipeline = try device.makeRenderPipelineState(descriptor: d)
     let pass = MTLRenderPassDescriptor()
@@ -49,8 +52,12 @@ func draw(_ path: String) throws -> [SIMD4<Float>] {
     let cmd = queue.makeCommandBuffer()!
     let enc = cmd.makeRenderCommandEncoder(descriptor: pass)!
     enc.setRenderPipelineState(pipeline)
-    enc.setFragmentTexture(input, index: 0)
-    enc.setFragmentSamplerState(sampler, index: 0)
+    if let vertices {
+        vertices.withUnsafeBytes { enc.setVertexBytes($0.baseAddress!, length: $0.count, index: 0) }
+    } else {
+        enc.setFragmentTexture(input, index: 0)
+        enc.setFragmentSamplerState(sampler, index: 0)
+    }
     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     enc.endEncoding()
     cmd.commit()
@@ -61,7 +68,7 @@ func draw(_ path: String) throws -> [SIMD4<Float>] {
     return pixels
 }
 
-let luv = try draw("luv.metal"), ftlc = try draw("t.metal"), poster = try draw("print.metal")
+let luv = try draw("luv"), ftlc = try draw("tonemap"), poster = try draw("print")
 var delta: Float = 0, error: Float = 0, changed = 0
 for i in pattern.indices {
     precondition(ftlc[i].w == 1 && luv[i].w == 1 && poster[i].w == 1)
@@ -77,3 +84,22 @@ for i in pattern.indices {
 }
 print("max vs Luv", delta, "max vs CPU", error, "changed channels", changed)
 precondition(delta < 0.001 && error < 0.001 && changed > w * h)
+
+// Position, normal, color. After interpolation red and green are the
+// pixel center in normalized coordinates. The tangent is (0.8, -0.6, 0).
+let mesh = try draw("attributes", entry: "mesh", vertices: [
+    -1, -1,  3, 4, 0,  0, 0, 0.25, 0.75,
+     3, -1,  3, 4, 0,  2, 0, 0.25, 0.75,
+    -1,  3,  3, 4, 0,  0, 2, 0.25, 0.75,
+])
+var meshError: Float = 0
+for i in mesh.indices {
+    let u = (Float(i % w) + 0.5) / Float(w), v = (Float(i / w) + 0.5) / Float(h)
+    let expected = SIMD4<Float>(1.175, 1.75 * u - 0.6, 1.875 * v, 0.75)
+    for j in 0..<4 {
+        precondition(mesh[i][j].isFinite)
+        meshError = max(meshError, abs(mesh[i][j] - expected[j]))
+    }
+}
+print("max attribute error", meshError)
+precondition(meshError < 0.001)

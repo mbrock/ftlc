@@ -1,9 +1,11 @@
 # Change the light without restarting the valley
 
-`tonemap.cc` is the last pass of Moppe's NHAL demo, written in C++.
-`print.cc` turns the same HDR scene into a woodcut. The terrain, 9,000
-trees, shadows, animation, vertex shader and pipeline layout still come
-from Moppe and Luv. Only the fragment program changes.
+`tonemap.cc` draws the final fullscreen triangle of Moppe's NHAL demo.
+FTLC compiles both shaders from one C++ file. In `print.cc` the vertex
+shader adds a paper color at each corner. The rasterizer interpolates it
+and the fragment shader uses it for the sky. You can make that change
+while the valley is running. Moppe still draws the terrain, 9,000 trees
+and shadows with Luv shaders.
 
 ## Compile one pass
 
@@ -13,25 +15,40 @@ From the FTLC root, with SPIRV-Tools and SPIRV-Cross on PATH:
 ```sh
 export FTLC=$PWD/build/ftlc
 for name in tonemap print; do
-  "$FTLC" --fragment=tonemap_fragment examples/fragment/$name.cc -o build/$name.spv
-  spirv-val --target-env vulkan1.2 build/$name.spv
+  "$FTLC" --vertex=tonemap_vertex --fragment=tonemap_fragment examples/fragment/$name.cc -o build/$name
 done
-spirv-cross build/tonemap.spv --reflect
+"$FTLC" --vertex=mesh_vertex --fragment=mesh_fragment examples/fragment/attributes.cc -o build/attributes
+for name in tonemap print attributes; do
+  spirv-val --target-env vulkan1.2 build/$name.vertex.spv
+  spirv-val --target-env vulkan1.2 build/$name.fragment.spv
+done
+spirv-cross build/print.vertex.spv --reflect
 ```
 
-The entry takes a `float2` at location zero, followed by `Texture2D<N>`
-and `Sampler<N>` arguments, and returns a `float4` at location zero. `N`
-is the Vulkan binding in set zero. The example uses 16 and 48 because
-that's how Luv maps NHAL's texture zero and sampler zero. These numbers
-are in the example, not the compiler. No device address feature is needed.
+With both flags FTLC parses once and checks the stages agree before writing
+either module. With only one flag `-o` names the exact output file.
 
-This is a small subset. Use the records and intrinsics in `gpu.hh`, scalar
-helpers, initialized locals, arithmetic, comparisons and `?:`. Keep samples
-and derivatives outside divergent branches. There is no uniformity analysis,
-general vector algebra, loop lowering, vertex stage or arbitrary C++ ABI.
-The compiler reads FTLC's checked tree, including the hidden return slot
-and temporaries FTLC already introduced for C++ records. It emits SPIR-V
-directly, without invoking another shader compiler.
+* A leading `unsigned` in the vertex entry reads `VertexIndex`. Each
+  `float`, `float2`, `float3` or `float4` parameter reads a vertex attribute
+  starting at location zero. `attributes.cc` shows a mesh input layout.
+* Return a `float4` clip position, or a record with that position first.
+  Subsequent fields become smooth varyings. Fragment parameters must match
+  their order and widths. The fragment returns one `float4` color.
+* `Texture2D<N>` and `Sampler<N>` are fragment resources at binding `N` in
+  set zero. NHAL's first texture and sampler use 16 and 48. Neither needs
+  a device address.
+
+`gpu.hh` declares the C++ overloads. FTLC emits SPIR-V vector instructions
+directly from the checked tree. Use `xyzw` or `rgba` component names,
+`swizzle(v, 2, 1, 0)` for constant permutations, and `+`, `-`, `*`, `/`
+with vectors of equal width or a scalar on either side. Helpers can return
+vectors. The header also declares dot, cross, length, normalize, mix, clamp,
+power, floor and fragment derivatives.
+
+This subset supports initialized, single-assignment locals and `?:`.
+There are no matrices, loops or general C++ memory operations in these
+stages. Keep implicit samples and derivatives out of divergent branches:
+FTLC rejects them in vertex shaders but doesn't check uniformity.
 
 ## Make an edit on Linux
 
@@ -50,20 +67,22 @@ cp examples/fragment/tonemap.cc build/edit.cc
 python3 examples/fragment/live.py "$demo" "$shaders" --watch build/edit.cc
 ```
 
-While flying, change `0.8f` in `build/edit.cc`, or copy `print.cc` over
-it. Try a typo and then undo. The watcher polls every 20 ms. FTLC's
+While flying, change `p * 0.5f` to `p * float2{-0.5f, 0.5f}` to mirror
+the scene. Copy `print.cc` over the file to replace both stages. Try a
+typo and then undo. The watcher polls every 20 ms. FTLC's
 `--edit` process retains the parsed include prefix; a changed prefix falls
-back to a cold compile. The watcher validates the candidate, compares its
-reflected interface with Luv's original and atomically renames the file
-before requesting a swap. NHAL builds the replacement between frames and
-retires the old handle through its existing Vulkan fences. Pipeline creation
-is still synchronous. Use only trusted shader inputs.
+back to a cold compile. The watcher validates both modules. The varyings
+may change together, but vertex inputs, resources and color outputs must
+still match the original pass. NHAL reads both files on command, builds
+one pipeline between frames and retires the old handle through its Vulkan
+fences. Pipeline creation is synchronous. Use only trusted shader inputs.
 
 `--check` needs no display. It freezes time and uses native MSAA to avoid
-temporal jitter. It compares the Luv and FTLC frames byte for byte, changes
-to the print, deliberately breaks C++ and then moves the texture to slot 17.
-Each rejection must leave the print intact. Undo must recover the first
-frame. The expected C++ diagnostic is part of the test. Exact equality was
+temporal jitter. It compares the Luv and FTLC frames byte for byte, checks
+the mirror to within one channel level and switches to the print. A typo,
+an invalid swizzle, a vertex derivative, mismatched varyings and a moved
+texture binding must each leave the print intact. Undo must recover the
+first frame. The diagnostics are part of the test. Exact equality was
 observed on lavapipe; floating-point contraction may differ on other GPUs.
 The printed swap time ends at pipeline installation, before drawing and
 readback. It excludes polling and waiting for a previous frame to finish
@@ -72,20 +91,25 @@ in this stepped mode.
 ## Check the other targets
 
 ```sh
-spirv-cross "$shaders/tonemap.fragment.spv" --msl --msl-version 30000 --output build/luv.metal
-spirv-cross build/tonemap.spv --msl --msl-version 30000 --output build/t.metal
-spirv-cross build/print.spv --msl --msl-version 30000 --output build/print.metal
-for name in tonemap print; do
-  spirv-cross build/$name.spv --hlsl --shader-model 60 --output build/$name.hlsl
-  dxc -T ps_6_0 -E main build/$name.hlsl -Fo build/$name.dxil
-  naga build/$name.spv build/$name.wgsl
-  naga build/$name.wgsl
+for stage in vertex fragment; do
+  if [ "$stage" = vertex ]; then profile=vs_6_0; flip=--flip-vert-y
+  else profile=ps_6_0; flip=; fi
+  spirv-cross "$shaders/tonemap.$stage.spv" --msl --msl-version 30000 $flip --output build/luv.$stage.metal
+  for name in tonemap print attributes; do
+    path=build/$name.$stage
+    spirv-cross $path.spv --msl --msl-version 30000 $flip --output $path.metal
+    spirv-cross $path.spv --hlsl --shader-model 60 --output $path.hlsl
+    dxc -T $profile -E main $path.hlsl -Fo $path.dxil
+    naga $path.spv $path.wgsl
+    naga $path.wgsl
+  done
 done
 ```
 
-On a Mac, put the three `.metal` files and `metal.swift` in one directory.
+On a Mac, put the eight `.metal` files and `metal.swift` in one directory.
 Run `swiftc metal.swift -o check && ./check` there. It draws a synthetic
-HDR pattern with each shader, checks the tonemap against Luv and a CPU
-reference and checks that the print changes the image. This route uses
+HDR pattern, checks the tonemap against Luv and a CPU reference and checks
+that the print changes the image. It also draws an interleaved vertex buffer
+and checks the interpolated result at every pixel. This route uses
 Apple's runtime MSL compiler. The DXIL and WGSL checks above do not run
 the shaders or remap bindings for Moppe's other backends.
