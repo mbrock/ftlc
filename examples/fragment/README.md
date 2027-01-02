@@ -30,6 +30,11 @@ spirv-cross build/print.vertex.spv --reflect
 With both flags FTLC parses once and checks the stages agree before writing
 either module. With only one flag `-o` names the exact output file.
 
+By default FTLC marks shader arithmetic `NoContraction`. Pass
+`-ffp-contract=fast` to let the driver fuse operations, as in Luv's SPIR-V.
+This changes rounding and can move the edge of a triangle. It does not
+change native code or the wave example's device-address kernel.
+
 * The first two `unsigned` vertex inputs read `VertexIndex` and `InstanceIndex`. Each
   `float`, `float2`, `float3` or `float4` parameter reads a vertex attribute
   starting at location zero. `attributes.cc` shows a mesh input layout.
@@ -45,14 +50,19 @@ either module. With only one flag `-o` names the exact output file.
   texture and sampler use 16 and 48.
 * `Uniform<Frame, N>` checks the C++ offsets of contiguous `float4` and
   column-major `float4x4` members. Read `frame.value.projection` as in
-  `uniforms.cc`. `Storage<T, N>` is a read-only runtime array of `unsigned`,
+  `uniforms.cc`. Take the block by value at the entry point and pass it
+  to helpers by `const Uniform<Frame, N>&`. Each field still loads directly
+  from the same descriptor. `Storage<T, N>` is a read-only runtime array of `unsigned`,
   `uint4`, `float`, `float2` or `float4`. `packed.cc` pulls vertices from raw words.
 
 `gpu.hh` declares the C++ overloads. FTLC emits SPIR-V vector instructions
 directly from the checked tree. Use `xyzw` or `rgba` component names,
 `swizzle(v, 2, 1, 0)` for constant permutations, and `+`, `-`, `*`, `/`
 with vectors of equal width or a scalar on either side. Helpers can return
-vectors. The header also declares dot, cross, length, normalize, mix, clamp,
+vectors or plain records of scalars, vectors and matrices. Initialize every
+field, assign whole records and pass them on by const reference. These
+records need no std140 padding and never become stage inputs or bindings.
+The header also declares dot, cross, length, normalize, mix, clamp,
 power, floor and fragment derivatives.
 
 Use initialized locals, whole-vector assignments, scalar compounds,

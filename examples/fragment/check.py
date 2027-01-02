@@ -15,6 +15,15 @@ with tempfile.TemporaryDirectory() as tmp:
         for stage in ['vertex', 'fragment']:
             sp.run(['spirv-val', '--target-env', 'vulkan1.2', f'{out}.{stage}.spv'], check=True)
 
+    for flags, strict in [([], True), (['-ffp-contract=fast'], False),
+                          (['-ffp-contract=fast', '-ffp-contract=off'], True)]:
+        sp.run([compiler, *flags, '--vertex=uniform_vertex', '--fragment=uniform_fragment',
+                here / 'uniforms.cc', '-o', out], check=True)
+        for stage in ['vertex', 'fragment']:
+            text = sp.check_output(['spirv-dis', f'{out}.{stage}.spv'], text=True)
+            if ('NoContraction' in text) != strict:
+                raise SystemExit(f'{stage}: wrong contraction policy for {flags}')
+
     for entry, shape in [('reduce', '64 1 1'), ('copy_tile', '16 4 1')]:
         sp.run([compiler, f'--compute={entry}', here / 'groups.cc', '-o', out], check=True)
         sp.run(['spirv-val', '--target-env', 'vulkan1.2', out], check=True)

@@ -37,6 +37,7 @@ struct Module {
     UnorderedMap<u32, u32> uniform_pointers;
     UnorderedMap<u32, Words> bindings;
     ExecutionModel stage = ExecutionModelMax;
+    bool contract = false;
     Var* invocation = nullptr;
     u32 global_id = 0, local_index = 0;
     StructDef* output_record = nullptr;
@@ -109,6 +110,31 @@ struct Module {
         }
         if (width != n) return 0;
         return n == 2 ? xy : n == 3 ? xyz : rgba;
+    }
+
+    // A helper's private record is a composite. Unlike a uniform or
+    // storage block it has no byte layout, descriptor or stage locations.
+    u32 local_type(Type* t) {
+        if (u32 ty = graphics_type(t)) return ty;
+        if (!t->is_struct() || !t->sd) return 0;
+        auto* sd = t->sd;
+        if (sd->tmpl || sd->is_union || sd->packed_layout || !sd->bases.empty() || sd->polymorphic
+            || sd->fields.empty() || !sd->unnamed_bits.empty() || sd->fields.size() > UINT16_MAX - 2) return 0;
+        if (auto it = records.find(sd); it != records.end()) return it->second;
+        Words fields;
+        for (const auto& field : sd->fields) {
+            u32 ty = type(field.ty);
+            if (field.in_union || field.bit_width || (!lanes(ty) && ty != boolean && ty != ui && ty != mat4 && ty != uint4))
+                fatal("GPU: expected a scalar, vector or matrix in '{}'", interner().name(field.name));
+            fields.push_back(ty);
+        }
+        u32 id = next++;
+        put(types, OpTypeStruct, {id}, fields);
+        return records[sd] = id;
+    }
+
+    bool uniform(Type* t) {
+        return t->is_struct() && t->sd && t->sd->tmpl && interner().name(t->sd->tmpl->name) == "Uniform";
     }
 
     u32 uniform_block(Type* t, Words& layout) {
@@ -351,7 +377,7 @@ struct Module {
             if (name != "operator*" || n != 2 || left != mat4 || (ret != rgba && ret != mat4) || arg_type(1) != ret)
                 fatal(e->loc, "GPU: expected float4x4 times float4 or float4x4");
             put(code, ret == mat4 ? OpMatrixTimesMatrix : OpMatrixTimesVector, {ret, id, arg(0), arg(1)});
-            put(annotations, OpDecorate, {id, DecorationNoContraction});
+            if (!contract) put(annotations, OpDecorate, {id, DecorationNoContraction});
         } else if (name == "gpu_texel" && n == 2 && arg_type(1) == xy
             && ((left == image && ret == rgba) || (left == depth && ret == fp))) {
             u32 tex = arg(0), at = next++, color = left == depth ? next++ : id;
@@ -423,7 +449,7 @@ struct Module {
                   : name == "operator*" ? OpFMul : name == "operator/" ? OpFDiv : OpNop;
             if (op != OpNop && first && n == 2) {
                 put(code, op, {ret, id}, args);
-                put(annotations, OpDecorate, {id, DecorationNoContraction});
+                if (!contract) put(annotations, OpDecorate, {id, DecorationNoContraction});
             } else {
                 u32 ext = name == "gpu_pow" && n == 2 ? GLSLstd450Pow
                     : name == "gpu_clamp" && n == 3 ? GLSLstd450FClamp
@@ -453,13 +479,17 @@ struct Module {
     // Only written graphics locals need storage. Hoist the pointer, not the
     // initialization: a declaration inside a loop runs on every iteration.
     void bind_local(Var* var, u32 init) {
+        if (glsl && var->ty->kind == T::Ref && uniform(var->ty->base)) {
+            uniforms[var] = init;
+            return;
+        }
         if (!glsl || !var->written) {
             locals[var] = init;
             return;
         }
-        u32 ty = type(var->ty);
-        if (!lanes(ty) && ty != ui && ty != uint4 && ty != boolean)
-            fatal(var->loc, "GPU: expected a mutable scalar or vector");
+        u32 ty = var->ty->is_struct() ? local_type(var->ty) : type(var->ty);
+        if (!ty || ty == image || ty == depth || ty == sampler)
+            fatal(var->loc, "GPU: expected a mutable scalar, vector, matrix or record");
         u32& ptr = function_pointers[ty];
         if (!ptr) put(types, OpTypePointer, {ptr = next++, StorageClassFunction, ty});
         u32 slot = slots[var] = next++;
@@ -471,7 +501,8 @@ struct Module {
         if (auto it = locals.find(var); it != locals.end()) return it->second;
         if (auto it = slots.find(var); it != slots.end()) {
             u32 id = next++;
-            put(code, OpLoad, {type(var->ty), id, it->second});
+            u32 ty = var->ty->is_struct() ? local_type(var->ty) : type(var->ty);
+            put(code, OpLoad, {ty, id, it->second});
             return id;
         }
         fatal(loc, "GPU: unknown local or host global");
@@ -487,7 +518,7 @@ struct Module {
         }
         if ((e->kind != E::Assign && e->kind != E::PreInc && e->kind != E::PostInc)
             || e->a->kind != E::Var || !slots.contains(e->a->var))
-            fatal(e->loc, "GPU: expected assignment to an initialized scalar or vector local");
+            fatal(e->loc, "GPU: expected assignment to an initialized local");
         u32 slot = slots[e->a->var], v;
         if (e->kind == E::Assign) v = value(e->b);
         else {
@@ -518,7 +549,7 @@ struct Module {
             e = e->a;
         switch (e->kind) {
             case E::AddrOf:
-                if (glsl && graphics_type(e->a->ty)) return value(e->a);
+                if (glsl && local_type(e->a->ty)) return value(e->a);
                 fatal(e->loc, "GPU: unsupported address");
             case E::Comma: {
                 // Materialized records end in tmp or &tmp. The producer
@@ -543,18 +574,18 @@ struct Module {
             }
             case E::InitList: {
                 const auto& args = e->cargs();
-                u32 ty = graphics_type(e->ty);
+                u32 ty = glsl ? local_type(e->ty) : 0;
                 if (glsl && ty && wrappers.contains(e->ty->sd) && args.size() == 1) return value(args[0]);
-                if (!glsl || !ty || (ty != output_type && ty != mat4 && ty != uint4 && lanes(ty) < 2))
-                    fatal(e->loc, "GPU: expected a vector or shader result");
+                if (!ty || ty == image || ty == depth || ty == sampler)
+                    fatal(e->loc, "GPU: expected a vector, matrix or shader record");
                 Words parts;
                 for (auto* arg : args) {
                     // A void initializer marks an unused alias in the union.
                     if (arg->kind == E::InitList && arg->ty->kind == T::Void) continue;
                     parts.push_back(value(arg));
                 }
-                if (parts.size() != (ty == output_type || ty == mat4 || ty == uint4 ? e->ty->sd->fields.size() : lanes(ty)))
-                    fatal(e->loc, "GPU: initialize every component of the vector or shader result");
+                if (parts.size() != (lanes(ty) ? lanes(ty) : e->ty->sd->fields.size()))
+                    fatal(e->loc, "GPU: initialize every component of the vector or shader record");
                 put(code, OpCompositeConstruct, {ty, id}, parts);
                 return id;
             }
@@ -572,7 +603,7 @@ struct Module {
                 return read_local(e->var, e->loc);
             case E::Member: case E::Deref: {
                 if (glsl) {
-                    if (e->kind == E::Deref && e->a->kind == E::Var && (graphics_type(e->ty) || storage_element(e->ty)))
+                    if (e->kind == E::Deref && e->a->kind == E::Var && (local_type(e->ty) || storage_element(e->ty)))
                         return value(e->a);
                     if (e->kind == E::Member && wrappers.contains(e->a->ty->sd)) return value(e->a);
                     if (e->kind != E::Member) fatal(e->loc, "GPU: unsupported dereference");
@@ -583,11 +614,19 @@ struct Module {
                         return id;
                     }
                     if (load_uniform_field(e, id)) return id;
-                    u32 parent = graphics_type(e->a->ty);
+                    u32 parent = local_type(e->a->ty);
                     if (parent == mat4) put(code, OpCompositeExtract, {rgba, id, value(e->a), u32(e->ival / 16)});
                     else if (parent == uint4) put(code, OpCompositeExtract, {ui, id, value(e->a), u32(e->ival / 4)});
                     else if (lanes(parent) > 1) put(code, OpCompositeExtract, {fp, id, value(e->a), u32(e->ival / 4)});
-                    else fatal(e->loc, "GPU: expected vector component, matrix column or uniform field");
+                    else if (parent && (parent == output_type || records.contains(e->a->ty->sd))) {
+                        const auto& fields = e->a->ty->sd->fields;
+                        for (u32 i = 0; i < fields.size(); ++i) {
+                            if (fields[i].offset != e->ival) continue;
+                            put(code, OpCompositeExtract, {type(fields[i].ty), id, value(e->a), i});
+                            return id;
+                        }
+                        fatal(e->loc, "GPU: unknown record field");
+                    } else fatal(e->loc, "GPU: expected vector component, matrix column or record field");
                     return id;
                 }
                 u32 p = address(e);
@@ -611,10 +650,20 @@ struct Module {
                 if (glsl && f && !f->body) return intrinsic(e, id);
                 if (!f || !f->body || e->cargs().size() != f->params.size() || active.contains(f))
                     fatal(e->loc, "GPU: expected a nonrecursive helper with a definition");
-                usize first = glsl && graphics_type(f->ty->base) ? 1 : 0;
+                usize first = glsl && local_type(f->ty->base) ? 1 : 0;
                 if (first && f->params.empty()) fatal(e->loc, "GPU: missing return slot");
                 Words args;
-                for (usize i = first; i < f->params.size(); ++i) args.push_back(value(e->cargs()[i]));
+                for (usize i = first; i < f->params.size(); ++i) {
+                    Expr* arg = e->cargs()[i];
+                    Type* param = f->params[i]->ty;
+                    if (glsl && param->kind == T::Ref && uniform(param->base)) {
+                        // Forward the descriptor, never a copy of the block or an arbitrary pointer.
+                        if (arg->kind != E::Var || !uniforms.contains(arg->var) || !(param->pcv & Type::cv_const)
+                            || arg->var->ty->base->sd != param->base->sd)
+                            fatal(arg->loc, "GPU: pass a uniform block by const reference");
+                        args.push_back(uniforms.at(arg->var));
+                    } else args.push_back(value(arg));
+                }
                 active.insert(f);
                 for (usize i = 0; i < args.size(); ++i) bind_local(f->params[first + i], args[i]);
                 Var* saved_slot = result_slot;
@@ -709,7 +758,7 @@ struct Module {
                     : e->kind == E::Sub ? (floats ? OpFSub : OpISub)
                     : e->kind == E::Mul ? (floats ? OpFMul : OpIMul) : (floats ? OpFDiv : OpUDiv);
                 put(code, op, {type(e->ty), id, a, value(e->b)});
-                if (e->ty->kind == T::Float) put(annotations, OpDecorate, {id, DecorationNoContraction});
+                if (!contract && e->ty->kind == T::Float) put(annotations, OpDecorate, {id, DecorationNoContraction});
                 return id;
             }
             default: fatal(e->loc, "GPU: unsupported expression {}", int(e->kind));
@@ -727,7 +776,7 @@ struct Module {
                 Expr* init = s->expr;
                 if (init && init->kind == E::Assign && init->a->kind == E::Var && init->a->var == s->var)
                     init = init->b;
-                else if (!glsl || !init || init->kind != E::Comma || !graphics_type(s->var->ty))
+                else if (!glsl || !init || init->kind != E::Comma || !local_type(s->var->ty))
                     fatal(s->loc, "GPU: initialize locals at declaration");
                 bind_local(s->var, value(init));
                 // Named return value optimization eliminates the final copy.
@@ -921,7 +970,7 @@ struct Module {
                 if (!shared) bindings[slot] = {StorageClassStorageBuffer, type(element)};
                 continue;
             }
-            if (t->is_struct() && t->sd && t->sd->tmpl && interner().name(t->sd->tmpl->name) == "Uniform") {
+            if (uniform(t)) {
                 auto& args = t->sd->bindings;
                 if (!p->ty->copy_in || args.size() != 2 || args[1].second.ty || args[1].second.which != TArg::None)
                     fatal(entry->loc, "GPU: pass Uniform<T, Binding> by value");
@@ -1056,6 +1105,7 @@ void write_module(const String& path, const Words& out) {
 
 void graphics(const Vec<Func*>& functions, const Options& opt) {
     Module vs, fs;
+    vs.contract = fs.contract = opt.shader_contract;
     Words vert, frag;
     if (!opt.compute.empty()) {
         write_module(opt.output, vs.graphics(find_entry(functions, opt.compute), opt.compute, ExecutionModelGLCompute));

@@ -286,6 +286,7 @@ struct Options {
     bool edit = false;
     bool live = false;
     String vertex, fragment, compute;
+    bool shader_contract = false;
     bool graphics() const { return !vertex.empty() || !fragment.empty() || !compute.empty(); }
     bool c_first = false;
     bool time_phases = false;
@@ -423,6 +424,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "--fragment=NAME\twrite a SPIR-V fragment module (also works with --edit)\n"
      "\twith both, -o BASE writes BASE.vertex.spv and BASE.fragment.spv\n"
      "--compute=NAME\twrite a SPIR-V compute module (also works with --edit)\n"
+     "-ffp-contract=fast\tallow floating-point contraction in SPIR-V shaders\n"
 #endif
 #if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
      "--native-object\twrite a host-linkable ELF object for the program\n"
@@ -1113,6 +1115,7 @@ Options parse_args(int argc, char** argv) {
             if (a.size() > n && a[n] != '=') option_error("unrecognized command-line option '%s'", a.c_str());
             o.profile = a.size() > n ? a.substr(n + 1) : String();
         } else if (a.starts_with("-f")) {
+            if (a.starts_with("-ffp-contract=")) o.shader_contract = a == "-ffp-contract=fast";
             if (a == "-fno-omit-frame-pointer" || a == "-fomit-frame-pointer") o.link.frame_pointer = a[2] == 'n';
             const AcceptedOption* e = accepted_f_option(a);
             if (StringView p = StringView(a).substr(a.starts_with("-fno-") ? 5 : 2);
