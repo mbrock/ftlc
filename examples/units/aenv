@@ -1,0 +1,3 @@
+export D=$(realpath ..) UNITS=$(realpath ../algebra) HEADERS=$(realpath ../inc) FTLC_NOCACHE=1
+export EXAMPLE=$D/ftlc/examples/moppe FTLC=$D/ftlc/build/base
+flags=(-std=c++23 -O3 -ffp-contract=off -DNDEBUG -DBOX3D_DOUBLE_PRECISION -DNXT_RT_ENABLE_TRACE=0 -DMOPPE_GPU_EVOLUTION -I. -I$HEADERS -Inxt/src -Ithird_party/{box3d/src,box3d/include,nanoarrow,zstd} -I$UNITS/src/{core,systems,utility}/include -Ibuild/{capture,nhal-orogeny,nhal-world,site-shaders})

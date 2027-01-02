@@ -1,0 +1,10 @@
+set -eu
+source ../aenv
+for cmd in '../ftlc/build/algebra -I../overlay -DREAL' '../native061/build/stage1 -I../overlay -DEMBED'; do
+  for expr in 'meters_t bad = 1.0f*u::s' 'auto bad = (1.0f*u::m).numerical_value_in(u::s)' 'auto bad = river_width(1.0f*u::m)' 'scale_factor_t bad = 1.0f*u::m' 'meters_t bad{5.0f}'; do
+    printf '#include <moppe/terrain/river.hh>\nusing namespace moppe; using namespace moppe::terrain; %s;\n' "$expr" > ../rnegative.cc
+    if $cmd "${flags[@]}" -fsyntax-only ../rnegative.cc > ../rdiag 2>&1; then echo "accepted $expr"; exit 1; fi
+    grep -m1 'rnegative.cc:2:.*error:' ../rdiag
+  done
+  $cmd "${flags[@]}" -fsyntax-only ../rtypes.cc
+done

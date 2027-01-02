@@ -3686,7 +3686,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
     sel.all |= every_header;
     if (every_header)
-        for (StringView h : {"ftl/compress.h", "ftl/crypto.h", "ftl/jit.h", "ftl/json.h", "ftl/tls.h", "ftl/web.h"}) sel.headers.push_back(h);
+        for (StringView h : {"ftl/compress.h", "ftl/crypto.h", "ftl/jit.h", "ftl/json.h", "ftl/tls.h", "ftl/web.h", "ftl/units.h"}) sel.headers.push_back(h);
     auto [img, img_size] = library_image();
     const char* lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
     LibraryLoad load;
