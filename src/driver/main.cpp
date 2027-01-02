@@ -3094,6 +3094,9 @@ static void report_missed_tail_calls(const ThinVec<Ftl::IR::MustTail>& list) {
 }
 
 #include "driver/live.cpp"
+#ifdef FTLC_LIVE_GPU
+#include "driver/live_gpu.cpp"
+#endif
 #include "driver/edit.cpp"
 static EditSession* editing = nullptr;
 
@@ -3557,6 +3560,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     linked = &prog;
     if (!dropped_members.empty()) IR::undefined_vars_hook = [] { link_again(*linked, {}); };
     if (opt.live) editing->live.scan(prog, lo);
+#ifdef FTLC_LIVE_GPU
+    if (opt.live && std::getenv("FTLC_GPU_ENTRY"))
+        LiveGpu::compile(editing->live.definitions, std::getenv("FTLC_GPU_ENTRY"), opt.output + ".spv");
+#endif
     IR::Module mod = IR::lower(prog, lo);
     if (opt.live) editing->live.bind(prog, mod, undefined_uses);
     if (opt.pgo != Options::Pgo::None) {

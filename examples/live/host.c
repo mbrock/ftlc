@@ -14,6 +14,13 @@ static Word seen;
 static void *pending;
 static Word *dispatch, *slots;
 
+#ifdef FTLC_LIVE_GPU
+// The shader and the native patch travel in the same immutable image.
+const void *ftl_live_pending_symbol(const char *name) {
+    return pending ? dlsym(pending, name) : NULL;
+}
+#endif
+
 // The producer atomically renames a symlink to an immutable, numbered
 // image inside a private build directory. Never load a path from the link.
 Word ftl_live_prepare(Word *state, void *anchor, const char *dir) {
