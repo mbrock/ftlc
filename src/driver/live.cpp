@@ -64,6 +64,7 @@ struct Build {
     EditBodies source;
     Backend::LiveLink link;
     Vec<Func*> definitions, changed;
+    Vec<u8> carried;
     Vec<Hash128> bodies;
     Vec<Hash128> layouts;
     Vec<Pair<usize, usize>> closures;
@@ -176,7 +177,7 @@ struct Build {
             if (!v.users.empty() && v.bits != u64(use.result)) EditInput::restart("inconsistent constexpr result");
             v.bits = u64(use.result);
             v.users.insert(edge);
-            if (use.callee && !link.revision && !watched.empty()) v.reads.push_back({use.user, use.folded});
+            if (use.callee && source.capture_folds) v.reads.push_back({use.user, use.folded});
         }
         usize affected = 0;
         auto invalidate = [&](u64 edge) {
@@ -189,18 +190,22 @@ struct Build {
             // Reconcile with the host, never with a possibly skipped save.
             // An unchanged result discharges every matching edge. Changed,
             // removed and newly observed results must all reach their users.
-            for (const auto& [q, old] : values) {
-                auto it = fresh.find(q);
-                bool same = it != fresh.end() && it->second.bits == old.bits;
-                for (u64 edge : old.users)
-                    if (!same || !it->second.users.erase(edge)) invalidate(edge);
-            }
-            for (const auto& [q, v] : fresh)
-                for (u64 edge : v.users) invalidate(edge);
+            // Preserve both graphs. A successful full recheck may itself
+            // become the starting point for the next numeric edit.
+            auto difference = [&](const Graph& from, const Graph& to) {
+                for (const auto& [q, v] : from) {
+                    auto it = to.find(q);
+                    bool same = it != to.end() && it->second.bits == v.bits;
+                    for (u64 edge : v.users)
+                        if (!same || !it->second.users.contains(edge)) invalidate(edge);
+                }
+            };
+            difference(values, fresh);
+            difference(fresh, values);
         }
         std::fprintf(stderr, "ftlc: live dependencies: queries=%zu observations=%zu memo_hits=%zu affected=%zu\n",
                      fresh.size(), source.observations.size(), source.memo_hits, affected);
-        if (!link.revision) values = std::move(fresh);
+        if (!link.revision || source.capture_folds) values = std::move(fresh);
     }
 
     static bool instance(Func* f) {
@@ -433,7 +438,10 @@ struct Build {
                 dirty[k] = index[5 + k * 3] != bodies[k].lo || index[6 + k * 3] != bodies[k].hi;
         }
         dependencies(prog, dirty);
-        if (link.revision) patch(dirty, opts);
+        if (link.revision) {
+            patch(dirty, opts);
+            if (source.capture_folds) carried = std::move(dirty);
+        }
         opts.live_symbols = &symbols;
     }
 
@@ -798,6 +806,10 @@ struct Build {
         for (Var* g : images)
             if (!EditBodies::reimage(g, source.images.at(g))) return false;
         for (usize k : runtime) dirty[k] = 1;
+        // A folded result may match the most recent checkpoint but still
+        // differ from the running host. Every module must stand alone.
+        for (usize k = 0; k < carried.size(); ++k) dirty[k] |= carried[k];
+        changed.clear();
         patch(dirty, opts);
         std::fprintf(stderr, "ftlc: live dependencies: retained typed program, replayed=%zu affected=%zu\n",
                      calls.size(), changed.size());

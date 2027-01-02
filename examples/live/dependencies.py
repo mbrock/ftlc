@@ -146,13 +146,13 @@ int main() {
 
             turn()
             samples = {'equivalent': [], 'changed': [], 'undo': [], 'reparse': []}
-            for _ in range(rounds):
+            for i in range(rounds):
                 # The control makes the same change outside the retained
                 # spans too. Only the frontend work differs from 'changed'.
                 for case, expr, lowered, result in [('equivalent', 'x+2+2', 0, 11), ('changed', 'x+5', count, 12),
                                                      ('undo', 'x+4', 0, 11), ('reparse', 'x+5', count, 12)]:
                     start = perf_counter()
-                    elapsed = update('x+4', expr, lowered, suffix='// recheck\n' if case == 'reparse' else '')
+                    elapsed = update('x+4', expr, lowered, suffix=f'// recheck {i}\n' if case == 'reparse' else '')
                     turn(result)
                     samples[case].append((elapsed, (perf_counter() - start) * 1000))
             update('x+7', 'x+17', 0)  # Both modulo results are unchanged.
@@ -191,6 +191,24 @@ int main() {
                 b.write_text(second.replace('T(2.5f)', 'T(4.5f)'))
                 update('x+4', 'x+4', 2)
                 turn(mixed=59)
+                # Keep the new branch and the default argument while tuning
+                # its new literal. The checkpoint must remember both users.
+                branch = second.replace('return int(n*2.5f)', 'if(n>10) ++n; return int(n*1.25f)')
+                b.write_text(branch)
+                update('int x=9', 'int x=2', 2)
+                turn(tune=15, implicit=3)
+                b.write_text(branch.replace('1.25f', 'missing'))
+                update('int x=9', 'int x=2', status=1)
+                turn(tune=15, implicit=3)
+                b.write_text(branch.replace('1.25f', '2.75f'))
+                update('int x=9', 'int x=2', 2, retained=True)
+                turn(tune=33, implicit=3)
+                b.write_text(second)
+                update('x+4', 'x+4', 0, retained=True)
+                turn()
+                b.write_text(branch)
+                update('int x=9', 'int x=2', 2, retained=True)
+                turn(tune=15, implicit=3)
                 # A partial undo must keep the other file's change, even
                 # after a compile error and a rejected layout change.
                 a.write_text(first.replace('1.5f', '2.25f'))

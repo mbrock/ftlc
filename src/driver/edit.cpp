@@ -176,10 +176,9 @@ struct EditSession {
         return n == 1 ? int(c) : -1;
     }
 
-    // The original checkpoint owns stdin, revision numbers and the general
-    // reparse path. Keep the build worker as a second, immutable checkpoint
-    // only if the program has direct runtime reads we can update in place.
-    // A child that cannot prove the edit local requests an ordinary reparse.
+    // Keep the initial typed program for undo and at most one newer
+    // program. Otherwise inserting a statement would force every later
+    // numeric edit through the entire frontend until that statement went away.
     static constexpr int reparse = 75;
     bool retain(Options& opt, Ftl::Program& prog, Ftl::IR::LowerOptions& lo) {
 #if defined(__linux__) || defined(__APPLE__)
@@ -192,31 +191,38 @@ struct EditSession {
             return false;
         }
         for (usize k = 0; k < prog.globals.size(); ++k) prog.globals[k]->id = i32(k);
-        for (;;) {
+        for (bool first = true;; first = false) {
             pid_t pid = Run::fork_child();
             if (!pid) {
                 close(channel);
                 set_jobs(jobs);
-                if (!live.link.revision) return false;
+                if (first) return false; // Already checked by the full frontend.
                 validate();
                 // Fragment parsers must not inherit the whole program's
                 // language boundaries, unit visibility or observation sink.
                 auto saved = exchange(parse_setup, ParseSetup{});
                 if (!live.replay(prog, lo)) _exit(reparse);
                 parse_setup = saved;
-                opt.output += ".update";
                 return true;
             }
             int status = wait_worker(pid);
+            if (first && status) std::exit(status);
             if (!live.link.revision) {
-                if (status) std::exit(status);
                 live.restore(Run::read_whole_fd(pack_fd));
                 close(pack_fd);
                 pack_fd = -1;
+                opt.output += ".update";
             }
             char reply = char(status);
-            if (write_all(channel, StringView(&reply, 1)) || receive(channel) != 'u') _exit(0);
-            ++live.link.revision;
+            if (write_all(channel, StringView(&reply, 1))) _exit(0);
+            // A checkpoint can skip requests. The owner assigns the
+            // revision, even after a rejected edit or a partial undo.
+            auto* bytes = reinterpret_cast<unsigned char*>(&live.link.revision);
+            for (usize i = 0; i < sizeof(live.link.revision); ++i) {
+                int c = receive(channel);
+                if (c < 0) _exit(0);
+                bytes[i] = static_cast<unsigned char>(c);
+            }
         }
 #else
         return false;
@@ -234,7 +240,13 @@ struct EditSession {
         std::puts("ready");
         std::fflush(nullptr);
         char command[32];
-        pid_t retained = -1;
+        struct Checkpoint {
+            int fd = -1;
+            pid_t pid = -1;
+            void stop() {
+                if (fd >= 0) close(fd), wait_worker(pid);
+            }
+        } typed[2];
         while (std::fgets(command, sizeof command, stdin)) {
             StringView cmd(command);
             if (cmd == "quit\n") break;
@@ -249,11 +261,15 @@ struct EditSession {
             // write, a crash, or a failed compile cannot publish a partial pack.
             if (cmd == "build\n" && pack.empty()) pack_fd = Run::temp_fd(temp_root());
             if (opt.live && cmd == "build\n" && pack_fd < 0) fatal("--live: cannot create host index");
-            if (update) ++live.link.revision;
-            if (update && retained >= 0) {
-                if (write_all(channel, "u")) fatal("--live: lost typed checkpoint");
-                int status = receive(channel);
-                if (status < 0) fatal("--live: lost typed checkpoint");
+            if (update) {
+                ++live.link.revision;
+                StringView revision(reinterpret_cast<const char*>(&live.link.revision), sizeof(live.link.revision));
+                int status = reparse;
+                for (auto& t : typed) {
+                    if (t.fd < 0) continue;
+                    if (write_all(t.fd, revision) || (status = receive(t.fd)) < 0) fatal("--live: lost typed checkpoint");
+                    if (status != reparse) break;
+                }
                 if (status != reparse) {
                     std::printf("result %d\n", status);
                     std::fflush(stdout);
@@ -261,10 +277,10 @@ struct EditSession {
                 }
             }
             int pair[2];
-            bool offer = !opt.live_path.empty() && pack_fd >= 0 && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+            bool offer = !opt.live_path.empty() && (pack_fd >= 0 || update) && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
             pid_t pid = Run::fork_child();
             if (!pid) {
-                if (channel >= 0) close(channel), channel = -1;
+                for (auto& t : typed) if (t.fd >= 0) close(t.fd);
                 if (offer) close(pair[0]), channel = pair[1];
                 else set_jobs(jobs);
                 opt.syntax_only = cmd == "check\n";
@@ -278,12 +294,16 @@ struct EditSession {
                 if (usize(std::ranges::count(fresh, '\n')) > lines) EditInput::restart("line capacity");
                 return fresh;
             }
+            Checkpoint& retained = typed[update];
             if (offer) {
                 close(pair[1]);
-                if (receive(pair[0]) == 0) retained = pid, channel = pair[0];
+                if (receive(pair[0]) == 0) {
+                    retained.stop();
+                    retained = {pair[0], pid};
+                }
                 else close(pair[0]);
             }
-            int status = retained == pid ? 0 : wait_worker(pid);
+            int status = retained.pid == pid ? 0 : wait_worker(pid);
             if (pack_fd >= 0) {
                 if (status == 0) {
                     pack = Run::read_whole_fd(pack_fd);
@@ -297,7 +317,7 @@ struct EditSession {
             std::fflush(stdout);
 #endif
         }
-        if (retained >= 0) close(channel), wait_worker(retained);
+        for (auto& t : typed) t.stop();
         std::exit(0);
     }
 };

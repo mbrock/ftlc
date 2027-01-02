@@ -95,22 +95,31 @@ Try changing a camera distance, a vehicle threshold, then the egg limit
 below. Save without reverting the earlier changes. The next module keeps
 all three edits. Undo just the camera edit and it keeps the other two.
 
-The compiler holds two checkpoints. One precedes the first input read,
-so even the first source can change. The other keeps the typed program
-and a map from selected physical source spans to expressions. For a
+The compiler keeps a checkpoint before the first input read, so even the
+first source can change. After type checking, it keeps the program and
+a map from selected physical source spans to expressions. For a
 decimal `float` in an eligible source body, FTLC checks the token and
 its neighbours and updates the typed expression in a private worker.
 For a local `constexpr` object, it reruns the original constructor to
 get the new bytes. Macros, other compile-time uses and ambiguous spans
 can send the edit back to the first checkpoint.
 
-In one running Linux Vulkan game, 13 numeric changes to the camera,
-vehicle, travel controls and game tick took **105 ms** at the median
-from request to publication (83 to 118 ms). Each update lowered one to
-five functions. Adding a logging statement took **7.92 s** because the
-compiler parsed the whole program again. These timings exclude watching
-and drawing. For repeated structural changes in one source file, use
-`--live` and its much later parser checkpoint.
+After a full recheck the compiler can keep **one more** typed program.
+It tries the startup copy first, so undo can restore the original code
+even after a failed edit. The newer copy has its own observations and
+retains the set of functions that differed from startup. Every revision
+includes those functions too, even if a previous update never loaded.
+
+In one Linux Vulkan game, 13 numeric changes to the camera, vehicle,
+travel controls and game tick took **105 ms** at the median from request
+to publication (83 to 118 ms). To try the harder case, insert a log line
+in `MoppeGame::tick` that prints a `float`, then change that number five
+times. In a paired Linux build test, adding the line still took seconds.
+The five subsequent saves took a median of **93 ms** with the newer copy
+and **7.66 s** without it. Each typed process held about 2 GiB resident.
+We checked the six printed values and undo in one running game. Timings
+exclude watching and drawing. For repeated structural changes in one
+source file, use `--live` and its much later parser checkpoint.
 
 ## Edit a shared header
 
