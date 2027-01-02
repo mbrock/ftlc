@@ -285,8 +285,8 @@ struct Options {
     bool native_object = false;
     bool edit = false;
     bool live = false;
-    String vertex, fragment;
-    bool graphics() const { return !vertex.empty() || !fragment.empty(); }
+    String vertex, fragment, compute;
+    bool graphics() const { return !vertex.empty() || !fragment.empty() || !compute.empty(); }
     bool c_first = false;
     bool time_phases = false;
     bool time_json = false;
@@ -422,6 +422,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "--vertex=NAME\twrite a SPIR-V vertex module (also works with --edit)\n"
      "--fragment=NAME\twrite a SPIR-V fragment module (also works with --edit)\n"
      "\twith both, -o BASE writes BASE.vertex.spv and BASE.fragment.spv\n"
+     "--compute=NAME\twrite a SPIR-V compute module (also works with --edit)\n"
 #endif
 #if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
      "--native-object\twrite a host-linkable ELF object for the program\n"
@@ -1158,6 +1159,7 @@ Options parse_args(int argc, char** argv) {
 #ifdef FTLC_LIVE_GPU
         else if (a.starts_with("--vertex=") && a.size() > 9) o.vertex = a.substr(9);
         else if (a.starts_with("--fragment=") && a.size() > 11) o.fragment = a.substr(11);
+        else if (a.starts_with("--compute=") && a.size() > 10) o.compute = a.substr(10);
 #endif
 #if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
         else if (a == "--native-object") o.native_object = o.link.pie = true;
@@ -3982,6 +3984,8 @@ int main_on_large_stack(int argc, char** argv) {
     catch_crashes(opt.inputs);
     if (wp.source_dep_target && opt.deps && opt.input)
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
+    if (!opt.compute.empty() && (!opt.vertex.empty() || !opt.fragment.empty()))
+        option_error("--compute cannot be combined with --vertex or --fragment");
     if (opt.graphics() && (opt.inputs.size() != 1 || !opt.output_set || opt.live || opt.native_object
         || opt.assembly || opt.compile_only || opt.emit_ir || opt.preprocess || opt.deps || !opt.libs.empty()))
         option_error("shader compilation needs one source and -o FILE instead of a native build");

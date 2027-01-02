@@ -4,8 +4,10 @@
 FTLC compiles both shaders from one C++ file. In `print.cc` the vertex
 shader adds a paper color at each corner. The rasterizer interpolates it
 and the fragment shader uses it for the sky. You can make that change
-while the valley is running. Moppe still draws the terrain, 9,000 trees
-and shadows with Luv shaders.
+while the valley is running. This directory contains the original isolated
+test. For the entire valley and individual game passes, use Moppe's
+`experiment/ftlc-shaders` branch and `tools/ftlc/shaders.py` instead of
+applying the demo patch below.
 
 ## Compile one pass
 
@@ -28,15 +30,20 @@ spirv-cross build/print.vertex.spv --reflect
 With both flags FTLC parses once and checks the stages agree before writing
 either module. With only one flag `-o` names the exact output file.
 
-* A leading `unsigned` in the vertex entry reads `VertexIndex`. Each
+* The first two `unsigned` vertex inputs read `VertexIndex` and `InstanceIndex`. Each
   `float`, `float2`, `float3` or `float4` parameter reads a vertex attribute
   starting at location zero. `attributes.cc` shows a mesh input layout.
 * Return a `float4` clip position, or a record with that position first.
   Subsequent fields become smooth varyings. Fragment parameters must match
-  their order and widths. The fragment returns one `float4` color.
-* `Texture2D<N>` and `Sampler<N>` are fragment resources at binding `N` in
-  set zero. NHAL's first texture and sampler use 16 and 48. Neither needs
-  a device address.
+  their order and widths. A fragment can take `FragCoord` and return a
+  `float4` or a record with one field per color attachment (`scene_copy.cc`).
+* `Texture2D<N>`, `Depth2D<N>` and `Sampler<N>` are resources at binding
+  `N` in set zero. Use explicit levels outside fragments. NHAL's first
+  texture and sampler use 16 and 48.
+* `Uniform<Frame, N>` checks the C++ offsets of contiguous `float4` and
+  column-major `float4x4` members. Read `frame.value.projection` as in
+  `uniforms.cc`. `Storage<T, N>` is a read-only runtime array of `unsigned`,
+  `float`, `float2` or `float4`. `packed.cc` pulls vertices from raw words.
 
 `gpu.hh` declares the C++ overloads. FTLC emits SPIR-V vector instructions
 directly from the checked tree. Use `xyzw` or `rgba` component names,
@@ -45,10 +52,26 @@ with vectors of equal width or a scalar on either side. Helpers can return
 vectors. The header also declares dot, cross, length, normalize, mix, clamp,
 power, floor and fragment derivatives.
 
-This subset supports initialized, single-assignment locals and `?:`.
-There are no matrices, loops or general C++ memory operations in these
-stages. Keep implicit samples and derivatives out of divergent branches:
-FTLC rejects them in vertex shaders but doesn't check uniformity.
+Use initialized locals, whole-vector assignments, scalar compounds,
+`if/else`, short-circuit conditions and counted `for` loops (`loop.cc`).
+Use unsigned indices. There are no early returns, component writes,
+arbitrary pointers, bounds checks or uniformity checks. Keep derivatives,
+implicit samples and barriers out of divergent control flow.
+
+## Compute with descriptors
+
+```sh
+"$FTLC" --compute=reduce examples/fragment/groups.cc -o build/groups.spv
+python3 examples/fragment/check.py
+```
+
+Unlike the [wave kernel](../waves/README.md), this entry needs no device
+addresses or host runtime. `Invocation<64>` specifies a 64 × 1 × 1 workgroup.
+It supplies global `x`, `y`, `z` and the local linear index `local`.
+`RWStorage<T, N>` permits reads and writes, and `gpu_atomic_add` on unsigned
+elements returns the old value (device scope, relaxed ordering). A
+`Shared<T, Count>` parameter allocates a workgroup array, not a binding.
+`gpu_barrier()` synchronizes the group and makes shared writes visible.
 
 ## Make an edit on Linux
 
