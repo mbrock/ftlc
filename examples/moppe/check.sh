@@ -136,8 +136,10 @@ done
 
 example=$(dirname "$(realpath "$0")")
 for opt in -O0 -O3; do
-    python3 "$example/check_edit.py" "$tmp" "$opt" 2>"$tmp/edit.log" || { cat "$tmp/edit.log" >&2; exit 1; }
-    grep -q 'edit.cpp:10:.*error:.*missing' "$tmp/edit.log"
+    for order in '' --c-first; do
+        python3 "$example/check_edit.py" "$tmp" "$opt" "$order" 2>"$tmp/edit.log" || { cat "$tmp/edit.log" >&2; exit 1; }
+        grep -q 'edit.cpp:10:.*error:.*missing' "$tmp/edit.log"
+    done
 done
 cat > "$tmp/native.cpp" <<'EOF'
 #include <mp-units/framework.h>

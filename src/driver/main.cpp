@@ -283,6 +283,7 @@ struct Options {
     bool emit_ir = false;
     bool native_object = false;
     bool edit = false;
+    bool c_first = false;
     bool time_phases = false;
     bool time_json = false;
     bool strict_std = false;
@@ -419,6 +420,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
 #if (defined(__linux__) || defined(__APPLE__)) && (defined(FTL_OS_MACOS) || defined(FTL_OS_LINUX))
      "--edit\tkeep the parsed prefix for edits to the last C++ input\n"
      "\tread check, build or quit on stdin (Linux builds require --native-object)\n"
+     "--c-first\tparse the C units before C++ so an edit checkpoint can retain both\n"
 #endif
      "-MD, -MMD\talso write make dependencies (.d), as gcc does\n"
      "-MF -MT -MQ -MP\tthe dependency file's name, targets, phony rules\n"
@@ -1148,6 +1150,7 @@ Options parse_args(int argc, char** argv) {
 #endif
 #if (defined(__linux__) || defined(__APPLE__)) && (defined(FTL_OS_MACOS) || defined(FTL_OS_LINUX))
         else if (a == "--edit") o.edit = true;
+        else if (a == "--c-first") o.c_first = true;
 #endif
         else if (a.starts_with("-I") && (a.size() > 2 || i + 1 < argc))
             o.include_dirs.push_back(a.size() > 2 ? a.substr(2) : String(argv[++i]));
@@ -3126,9 +3129,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         for (const Unit& u : *units) mixed |= u.cxx != (*units)[0].cxx;
         if (mixed) {
             Vec<Unit> by_lang;
-            for (int c = 1; c >= 0; --c)
+            for (bool cpp : {!opt.c_first, opt.c_first})
                 for (Unit& u : *units)
-                    if (u.cxx == (c == 1)) by_lang.push_back(std::move(u));
+                    if (u.cxx == cpp) by_lang.push_back(std::move(u));
             units->swap(by_lang);
         }
         if (editing) editing->prepare(*units);

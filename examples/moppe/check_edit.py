@@ -8,13 +8,29 @@ out = Path(sys.argv[1])
 header, main, other = (out / name for name in ('scale.h', 'edit.cpp', 'other.c'))
 warm, cold, exe = (out / name for name in ('warm.o', 'cold.o', 'edit'))
 first = out / 'first.cpp'
-first.write_text('int before() { return 42; }\n')
+(out / 'shared.h').write_text('''enum Kind { slight, exact };
+struct Data { enum Kind kinds[2]; };
+static inline enum Kind select_kind(struct Data* d) { return d->kinds[1]; }
+''')
+original = '''extern "C" {
+#include "shared.h"
+enum Kind pick(struct Data* d);
+}
+int before() {
+    Data d{{slight, exact}};
+    return select_kind(&d) == exact && pick(&d) == exact ? 42 : 0;
+}
+'''
+first.write_text(original)
 header.write_text('''#define SCALE(x) ((x) * 17)
 #define TITLE "from header"
 #define CHECK_LINE __LINE__
 constexpr int first = __COUNTER__;
+int before();
 ''')
-other.write_text('''#define SCALE(x) ((x) * 21)
+other.write_text('''#include "shared.h"
+#define SCALE(x) ((x) * 21)
+enum Kind pick(struct Data* d) { return select_kind(d); }
 const char* name(void) { return "from C"; }
 static _Thread_local volatile int offset = 1;
 __attribute__((noinline)) int times(int x) {
@@ -32,13 +48,15 @@ static_assert(__COUNTER__ == first + 1);
 static_assert(CHECK_LINE == 5);
 static_assert(__INCLUDE_LEVEL__ == 0);
 int main() {
-    if (TITLE[5] != 'h' || name()[5] != 'C') return 1;
+    if (TITLE[5] != 'h' || name()[5] != 'C' || before() != 42) return 1;
     return SCALE(3) + times(2) != 93;
 }
 '''
 main.write_text(prefix + body)
 mac = sys.platform == 'darwin' or '--cross-mac' in sys.argv
 args = [os.environ['FTLC'], '-std=c++23', '-O3' if '-O3' in sys.argv else '-O0', other, first, main]
+if '--c-first' in sys.argv:
+    args.insert(1, '--c-first')
 if mac:
     # Mach-O's signature uses the basename of the executable.
     warm = exe
@@ -79,7 +97,7 @@ with sp.Popen([*args, '--edit', '-o', warm], stdin=sp.PIPE, stdout=sp.PIPE, text
     request(prefix + body, 0)
     first.write_text('int before() { return 43; }\n')
     request(prefix + body, 3, 'build')
-    first.write_text('int before() { return 42; }\n')
+    first.write_text(original)
     header.write_text(header.read_text().replace('17', '19'))
     request(prefix + body, 3, 'build')
     session.stdin.write('quit\n')

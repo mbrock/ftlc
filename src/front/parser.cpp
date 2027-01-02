@@ -1819,6 +1819,13 @@ void Parser::end_translation_unit() {
         if (!fresh && prev->second.t == e.t && prev->second.pos == SIZE_MAX) prev->second.pos = e.pos;
     }
     tu_enums_.clear();
+    // Identical header tokens can give a field an integer type in C and
+    // a distinct enum type in C++. Keep the C linkage, not the C layout's
+    // semantic types, when the C++ group starts.
+    if (unit_langs_ && !cxx() && lang_at(pos_)) {
+        tu_prev_tags_.clear();
+        tu_prev_enums_.clear();
+    }
     tu_unit_defs_built_ = false;
     ++tu_count_;
     tu_start_ = pos_;
