@@ -168,6 +168,15 @@ Program Parser::run() {
     if (stack_protector)
         for (const char* f : {"__ftl_ssp_init", "__stack_chk_fail"}) prog_.roots.push_back(rt(f));
     if (glibc_bridge) prog_.roots.push_back(rt("__ftl_glibc_bridge_start"));
+    // Only a call leaving the native object needs an ABI callback. A C
+    // definition in a later translation unit still expects an FTLC ID.
+    for (auto [call, i] : native_callbacks_) {
+        Func* f = call->fn;
+        while (f->link) f = f->link;
+        if (f->body || f->runtime || f->lazy) continue;
+        Expr*& arg = call->args()[i];
+        arg = callback_address(arg, call->loc);
+    }
     drain_lazy();
     if (parse_setup.main_optional && cxx() && (!tu_main_lines_ || tu_count_ == 0))
         for (usize i = 0; i < poly_classes_.size(); ++i) {

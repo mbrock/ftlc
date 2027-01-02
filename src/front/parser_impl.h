@@ -1981,6 +1981,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Expr* callback_address(Expr* fp, SrcLoc loc);
     Func* callback_entry(Func* f);
     bool build_callbacks();
+    Vec<Pair<Expr*, usize>> native_callbacks_;
     OrderedMap<String, Callbacks> callbacks_;
     UnorderedMap<Func*, Func*> callback_entries_;
     Stmt* fp_raw_test(Func* raw, Func* in, Type* rt, SrcLoc loc, const Var* skip = nullptr);

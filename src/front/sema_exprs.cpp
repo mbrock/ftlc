@@ -276,6 +276,10 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                     break;
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
+        if (parse_setup.native_object && i < ps.size() && ps[i]->kind == TypeKind::Ptr && !ps[i]->mem_of
+            && ps[i]->base->kind == TypeKind::Func && !f->runtime && !f->body && !f->cls
+            && (f->extern_c || !cxx()) && !unevaluated())
+            native_callbacks_.push_back({e, i});
     }
     if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
     if (e->b && !temps_.empty()) {

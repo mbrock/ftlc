@@ -9,6 +9,8 @@ static double sum(long a, long b, long c, long d, long e, long f, long g, double
     return a + 10*b + 100*c + 1000*d + 10000*e + 100000*f + 1000000*g + h;
 }
 __typeof__(&sum) load(void) { return sum; }
+// A system library such as SDL needs a callable address, not FTLC's ID.
+int run_host(int n, int (*cb)(int)) { return cb ? cb(n) : -1; }
 EOF
 cat > "$tmp/callback.h" <<'EOF'
 enum Codec { raw, compressed };
@@ -16,11 +18,13 @@ enum Codec { raw, compressed };
 struct View { long size, offset; };
 struct Decoder { int (*add)(enum Codec, struct View); };
 void init(struct Decoder*);
+int (*round_trip(int (*cb)(int)))(int);
 EOF
 cat > "$tmp/callback.c" <<'EOF'
 #include "callback.h"
 static int add(enum Codec codec, struct View src) { return codec + src.size - src.offset; }
 void init(struct Decoder* d) { d->add = &add; }
+int (*round_trip(int (*cb)(int)))(int) { return cb; }
 EOF
 cat > "$tmp/main.cpp" <<'EOF'
 #include <array>
@@ -33,7 +37,9 @@ extern "C" {
 #include "callback.h"
 using Fn = double (*)(long,long,long,long,long,long,long,double);
 Fn load();
+int run_host(int, int (*)(int));
 }
+int plus_two(int n) { return n + 2; }
 using V = float __attribute__((ext_vector_type(3)));
 static_assert(sizeof(V) == 16 && alignof(V) == 16);
 // The reference into the first by-value argument survives the second call,
@@ -97,6 +103,8 @@ int main() {
     Direction from{{2, 3, 4}}, to{{5, 7, 9}};
     if (mix(from, to) != 14) return 7;
     if (load()(1,2,3,4,5,6,7,0.5) != 7654321.5) return 3;
+    if (round_trip(plus_two) != plus_two) return 8;
+    if (run_host(7, plus_two) != 9 || run_host(7, nullptr) != -1) return 9;
     Decoder d{};
     init(&d);
     if (d.add(compressed, View{42, 6}) != 37) return 4;
