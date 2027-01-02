@@ -285,6 +285,7 @@ struct Options {
     bool native_object = false;
     bool edit = false;
     bool live = false;
+    String fragment;
     bool c_first = false;
     bool time_phases = false;
     bool time_json = false;
@@ -416,12 +417,15 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-P\twith -E: no line markers\n"
      "-dM\twith -E: print the macros defined at the end\n"
      "-fsyntax-only\tcheck the program, write nothing\n"
+#ifdef FTLC_LIVE_GPU
+     "--fragment=NAME\twrite a SPIR-V fragment module (also works with --edit)\n"
+#endif
 #if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
      "--native-object\twrite a host-linkable ELF object for the program\n"
 #endif
 #if (defined(__linux__) || defined(__APPLE__)) && (defined(FTL_OS_MACOS) || defined(FTL_OS_LINUX))
      "--edit\tkeep the parsed prefix for edits to the last C++ input\n"
-     "\tread check, build or quit on stdin (Linux builds require --native-object)\n"
+     "\tread check, build or quit on stdin (native Linux builds require --native-object)\n"
      "--live\tbuild a live host once, then read update commands for body edits (-O0)\n"
      "--c-first\tparse the C units before C++ so an edit checkpoint can retain both\n"
 #endif
@@ -1148,6 +1152,9 @@ Options parse_args(int argc, char** argv) {
             else if (l == "assembler-with-cpp") o.lang = Options::Lang::AsmCpp;
             else option_error("'-x %s': expected c, c++, assembler or assembler-with-cpp", l.c_str());
         } else if (a == "--emit-ir") o.emit_ir = true;
+#ifdef FTLC_LIVE_GPU
+        else if (a.starts_with("--fragment=") && a.size() > 11) o.fragment = a.substr(11);
+#endif
 #if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
         else if (a == "--native-object") o.native_object = o.link.pie = true;
 #endif
@@ -3432,7 +3439,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!object && !lx.plugins_used.empty())
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
-    parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.syntax_only;
+    parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.syntax_only || !opt.fragment.empty();
     parse_setup.syntax_only = opt.syntax_only && lx.plugins_used.empty();
     parse_setup.native_object = opt.native_object;
     if (editing) {
@@ -3478,6 +3485,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         diag_summary();
         return 0;
     }
+#ifdef FTLC_LIVE_GPU
+    if (!opt.fragment.empty()) {
+        LiveGpu::compile(prog.funcs, opt.fragment, opt.output, true);
+        diag_summary();
+        return 0;
+    }
+#endif
     if (object) {
         if (cache_session) cache_session->inputs_done();
         Unit& u = (*units)[0];
@@ -3848,7 +3862,7 @@ StringView uncached_variable() {
 
 bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache::Config& cfg, Ftl::Hash128& key,
                Ftl::Hash128& pack) {
-    if (opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
+    if (!opt.fragment.empty() || opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
         || opt.time_json || opt.plugin_trace || !opt.facts.empty()
         || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty()
         || opt.fix != Ftl::FixMode::Off)
@@ -3962,11 +3976,14 @@ int main_on_large_stack(int argc, char** argv) {
     catch_crashes(opt.inputs);
     if (wp.source_dep_target && opt.deps && opt.input)
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
+    if (!opt.fragment.empty() && (opt.inputs.size() != 1 || !opt.output_set || opt.live || opt.native_object
+        || opt.assembly || opt.compile_only || opt.emit_ir || opt.preprocess || opt.deps || !opt.libs.empty()))
+        option_error("--fragment needs one source and -o FILE instead of a native build");
     if (opt.edit) {
         if (opt.live && (opt.opt_level || opt.syntax_only || opt.link.debug || opt.link.glibc_bridge
                         || !((target_os_linux && target_is_x64) || target_os_macos)))
             option_error("--live needs -O0 without debug info on x64 Linux or Apple Silicon");
-        if (target_os_linux && !opt.native_object && !opt.syntax_only)
+        if (target_os_linux && !opt.native_object && !opt.syntax_only && opt.fragment.empty())
             option_error("--edit on Linux requires --native-object or -fsyntax-only");
         if (opt.inputs.empty() || opt.compile_only || opt.assembly
             || opt.preprocess || opt.deps || opt.emit_ir || !opt.libs.empty() || opt.fix != FixMode::Off

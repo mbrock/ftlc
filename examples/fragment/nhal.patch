@@ -1,0 +1,150 @@
+--- a/moppe/nhal/demo/main_linux.cc
++++ b/moppe/nhal/demo/main_linux.cc
+@@ -7,6 +7,8 @@
+
+ #include <SDL3/SDL.h>
+ #include <SDL3/SDL_vulkan.h>
++#include <poll.h>
++#include <unistd.h>
+
+ #include <algorithm>
+ #include <array>
+@@ -29,9 +31,13 @@
+     if (!file)
+       throw std::runtime_error ("cannot read " + path);
+     const std::streamsize size = file.tellg ();
++    if (size < 20 || size % 4 != 0)
++      throw std::runtime_error ("bad SPIR-V size: " + path);
+     std::vector<std::uint32_t> words (std::size_t (size) / 4);
+     file.seekg (0);
+-    file.read (reinterpret_cast<char*> (words.data ()), size);
++    if (!file.read (reinterpret_cast<char*> (words.data ()), size) ||
++        words.front () != 0x07230203)
++      throw std::runtime_error ("bad SPIR-V: " + path);
+     return words;
+   }
+
+@@ -67,6 +73,7 @@
+ int main (int argc, char** argv) {
+   std::string shader_path = MOPPE_NHAL_DEMO_SHADERS;
+   std::string capture_path;
++  std::string live;
+   int frames = 30;
+   bool native = false, window_wanted = false;
+   for (int i = 1; i < argc; ++i) {
+@@ -77,6 +84,8 @@
+       frames = std::max (1, std::atoi (argv[++i]));
+     else if (arg == "--shaders" && i + 1 < argc)
+       shader_path = argv[++i];
++    else if (arg == "--live-tonemap" && i + 1 < argc)
++      live = argv[++i];
+     else if (arg == "--native")
+       native = true;
+     else if (arg == "--window")
+@@ -156,7 +165,29 @@
+     auto last = start;
+     int rendered = 0;
+     bool running = true;
++    if (!live.empty ())
++      std::cout << "ready" << std::endl;
+     while (running) {
++      // The editor publishes a validated module before sending 'r'. In
++      // capture mode 'd' redraws the current pipeline at the same instant.
++      if (!live.empty ()) {
++        pollfd input { STDIN_FILENO, POLLIN, 0 };
++        if (!windowed || poll (&input, 1, 0) > 0) {
++          char cmd;
++          if (read (STDIN_FILENO, &cmd, 1) != 1 || cmd == 'q')
++            break;
++          if (cmd == 'r') {
++            try {
++              auto words = read_spirv (live);
++              scene->replace_tonemap (code (6), StageCode { {}, {}, words });
++              std::cout << "reloaded" << std::endl;
++            } catch (const std::exception& e) {
++              std::cerr << e.what () << std::endl;
++              std::cout << "rejected" << std::endl;
++            }
++          }
++        }
++      }
+       if (window) {
+         SDL_Event event;
+         while (SDL_PollEvent (&event)) {
+@@ -182,7 +213,7 @@
+       const double seconds =
+         capture_path.empty ()
+           ? std::chrono::duration<double> (now - start).count ()
+-          : 12.0 + rendered / 60.0;
++          : 12.0 + (live.empty () ? rendered / 60.0 : 0.0);
+       const double step =
+         std::min (0.1, std::chrono::duration<double> (now - last).count ());
+       last = now;
+@@ -205,7 +236,8 @@
+         continue;
+       }
+       ++rendered;
+-      const bool final = !capture_path.empty () && rendered == frames;
++      const bool final =
++        !capture_path.empty () && (!live.empty () || rendered == frames);
+       if (final)
+         device->capture_frame ([&capture_path] (const Capture& capture) {
+           write_tga (capture, capture_path);
+@@ -223,7 +255,10 @@
+       }
+       if (final) {
+         device->wait_idle ();
+-        running = false;
++        if (live.empty ())
++          running = false;
++        else
++          std::cout << "drawn" << std::endl;
+       }
+     }
+     device->wait_idle ();
+--- a/moppe/nhal/demo/scene.cc
++++ b/moppe/nhal/demo/scene.cc
+@@ -258,12 +258,7 @@
+     resolve.color_formats[0] = Format::rgba16_float;
+     m_resolve = device.create_render_pipeline (resolve);
+
+-    RenderPipelineDesc tonemap;
+-    tonemap.program = &shaders::tonemap::program;
+-    tonemap.vertex = shaders.tonemap_vertex;
+-    tonemap.fragment = shaders.tonemap_fragment;
+-    tonemap.color_formats[0] = device.surface_format ();
+-    m_tonemap = device.create_render_pipeline (tonemap);
++    replace_tonemap (shaders.tonemap_vertex, shaders.tonemap_fragment);
+
+     // The sun's view: depth only, conventional Z, biased away from the sun.
+     RenderPipelineDesc caster;
+@@ -290,6 +285,18 @@
+                                                "forest wind" });
+   }
+
++  void Scene::replace_tonemap (StageCode vertex, StageCode fragment) {
++    RenderPipelineDesc desc;
++    desc.program = &shaders::tonemap::program;
++    desc.vertex = vertex;
++    desc.fragment = fragment;
++    desc.color_formats[0] = m_device.surface_format ();
++    const auto next = m_device.create_render_pipeline (desc);
++    if (m_tonemap)
++      m_device.destroy (m_tonemap);
++    m_tonemap = next;
++  }
++
+   Scene::~Scene () {
+     m_device.wait_idle ();
+     for (Texture t : { m_color,
+--- a/moppe/nhal/demo/scene.hh
++++ b/moppe/nhal/demo/scene.hh
+@@ -38,6 +38,8 @@
+     Scene (Device& device, const Shaders& shaders, float render_scale = 0.5f);
+     ~Scene ();
+
++    void replace_tonemap (StageCode vertex, StageCode fragment);
++
+     // Begins a frame and records the scene at `seconds` of scene time; the
+     // host ends the frame (and may capture it first). False when the
+     // device had no drawable this time.
