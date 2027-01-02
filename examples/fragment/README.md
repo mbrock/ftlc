@@ -62,6 +62,9 @@ with vectors of equal width or a scalar on either side. Helpers can return
 vectors or plain records of scalars, vectors and matrices. Initialize every
 field, assign whole records and pass them on by const reference. These
 records need no std140 padding and never become stage inputs or bindings.
+Pass textures, samplers and storage buffers by value to forward their
+bindings. A `void` helper can write through a buffer, as `copy_word` does
+in `groups.cc`. Let it fall through at the end of the function.
 The header also declares dot, cross, length, normalize, mix, clamp,
 power, floor and fragment derivatives.
 

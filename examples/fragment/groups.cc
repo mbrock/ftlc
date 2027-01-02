@@ -14,8 +14,12 @@ void reduce(Invocation<64> lane, Storage<float, 0> samples, RWStorage<float, 1> 
     }
 }
 
+void copy_word(Storage<uint4, 0> src, RWStorage<uint4, 1> dst, unsigned i) {
+    gpu_store(dst, i, gpu_load(src, i));
+}
+
 // Copy a 256-wide image without interpreting its packed words as floats.
 void copy_tile(Invocation<16, 4> lane, Storage<uint4, 0> src, RWStorage<uint4, 1> dst) {
     unsigned i = lane.y * 256u + lane.x;
-    gpu_store(dst, i, gpu_load(src, i));
+    copy_word(src, dst, i);
 }

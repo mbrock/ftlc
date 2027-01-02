@@ -27,8 +27,11 @@ with tempfile.TemporaryDirectory() as tmp:
     for entry, shape in [('reduce', '64 1 1'), ('copy_tile', '16 4 1')]:
         sp.run([compiler, f'--compute={entry}', here / 'groups.cc', '-o', out], check=True)
         sp.run(['spirv-val', '--target-env', 'vulkan1.2', out], check=True)
-        if 'LocalSize ' + shape not in sp.check_output(['spirv-dis', out], text=True):
+        text = sp.check_output(['spirv-dis', out], text=True)
+        if 'LocalSize ' + shape not in text:
             raise SystemExit(f'{entry}: expected workgroup dimensions {shape}')
+        if entry == 'copy_tile' and 'OpStore' not in text:
+            raise SystemExit('copy_tile: dropped the write inside the void helper')
 
     # Equal block sizes are insufficient: a matrix and a column can trade places.
     result = sp.run([compiler, '--vertex=uniform_vertex', '--fragment=wrong_fragment',

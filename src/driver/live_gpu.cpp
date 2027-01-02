@@ -557,12 +557,16 @@ struct Module {
                 Expr* tmp = e->b->kind == E::AddrOf ? e->b->a : e->b;
                 if (!glsl || tmp->kind != E::Var || !(tmp->var->prvalue || tmp->var->is_temp))
                     fatal(e->loc, "GPU: expected a temporary");
-                // A by-value copy of an empty Storage tag is ((void)src, tmp), &tmp.
+                // Empty resource tags copy as ((void)src, tmp), &tmp. Preserve
+                // the original descriptor even though C++ copies no bytes.
                 Expr* copy = e->a;
-                if (tmp->var->is_temp == Var::call_copy && storage_element(tmp->ty) && copy->kind == E::Comma
+                if (tmp->var->is_temp == Var::call_copy && copy->kind == E::Comma
                     && copy->b->kind == E::Var && copy->b->var == tmp->var && copy->a->kind == E::Cast
-                    && copy->a->ty->kind == T::Void && copy->a->a->ty->sd == tmp->ty->sd)
-                    return value(copy->a->a);
+                    && copy->a->ty->kind == T::Void && copy->a->a->ty->sd == tmp->ty->sd) {
+                    u32 ty = graphics_type(tmp->ty);
+                    if (storage_element(tmp->ty) || ty == image || ty == depth || ty == sampler)
+                        return value(copy->a->a);
+                }
                 if (e->a->kind == E::Assign && e->a->a->kind == E::Var && e->a->a->var == tmp->var)
                     return value(e->a->b);
                 if (e->a->kind == E::Call && !e->a->cargs().empty()) {
@@ -674,7 +678,7 @@ struct Module {
                 result_slot = saved_slot;
                 named_result = saved_result;
                 active.erase(f);
-                if (!result) fatal(e->loc, "GPU: helper must end with a value");
+                if (!result && f->ty->base->kind != T::Void) fatal(e->loc, "GPU: helper must end with a value");
                 return result;
             }
             case E::LogNot:
@@ -825,9 +829,8 @@ struct Module {
                 Expr* e = s->expr;
                 if (glsl) {
                     if (e->kind == E::Cast && e->ty->kind == T::Void) e = e->a;
-                    if (e->kind == E::Call && e->fn && !e->fn->body
-                        && (stage == ExecutionModelGLCompute || interner().name(e->fn->name) == "gpu_discard_if")) {
-                        intrinsic(e, next++);
+                    if (e->kind == E::Call) {
+                        value(e);
                         return 0;
                     }
                     if (e->kind == E::Comma && e->b->kind == E::Var && e->b->var->in_return_slot)
@@ -844,6 +847,7 @@ struct Module {
                 return 0;
             }
             case StmtKind::Return:
+                if (s->expr && s->expr->ty->kind == T::Void) fatal(s->loc, "GPU: early return");
                 if (s->expr) return value(s->expr);
                 if (glsl && named_result) return read_local(named_result, s->loc);
                 fatal(s->loc, "GPU: early return");
