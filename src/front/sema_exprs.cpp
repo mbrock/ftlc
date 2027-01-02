@@ -1107,17 +1107,18 @@ bool Parser::vec_shape(Type* t, Type*& elem, i64& n) {
     return true;
 }
 
-Type* Parser::gnu_vector(Type* elem, i64 bytes, SrcLoc loc) {
+Type* Parser::gnu_vector(Type* elem, i64 bytes, SrcLoc loc, bool padded) {
     if (bytes == dependent_vector_bytes && in_pattern_) return dep_type();
-    check_vector_shape(elem, bytes, loc);
+    i64 storage = padded ? 4 * elem->size : bytes;
+    check_vector_shape(elem, storage, loc);
     prog_.gnu_vectors = true;
     String key = Types::str(elem) + "," + std::to_string(bytes);
     Type*& t = gnu_vector_types_[key];
     if (t) return t;
     t = arena().make<Type>();
     t->kind = TypeKind::Struct;
-    t->size = u32(bytes);
-    t->align = u32(min<i64>(bytes, 64));
+    t->size = u32(storage);
+    t->align = u32(min<i64>(storage, 64));
     t->base = elem;
     t->count = bytes / elem->size;
     t->sd = arena().make<StructDef>();
@@ -1504,7 +1505,7 @@ Expr* Parser::vec_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
 #else
                                      : long_type;
 #endif
-    Type* rt = cmp ? (is_cxx_gvec(vt) ? cxx_gvec(mask, vt->size, loc) : gnu_vector(mask, vt->size, loc)) : vt;
+    Type* rt = cmp ? (is_cxx_gvec(vt) ? cxx_gvec(mask, vt->size, loc) : gnu_vector(mask, vn * et->size, loc, vn == 3)) : vt;
     if (!checked && !is_i128(et))
         if (Expr* v = vec_sse(op, vt, rt, a, b, seq, loc)) {
             if (cmp) vec_masks_.insert(v);
