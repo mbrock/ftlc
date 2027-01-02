@@ -12,6 +12,7 @@ __typeof__(&sum) load(void) { return sum; }
 EOF
 cat > "$tmp/callback.h" <<'EOF'
 enum Codec { raw, compressed };
+#define INITIAL_VALUE 17
 struct View { long size, offset; };
 struct Decoder { int (*add)(enum Codec, struct View); };
 void init(struct Decoder*);
@@ -75,7 +76,7 @@ constexpr Metre metre{};
 template<auto U> struct Symbol {};
 static_assert(std::is_same_v<Symbol<Metre{}>, Symbol<metre>>);
 static_assert(!std::is_same_v<Symbol<Unit{}>, Symbol<metre>>);
-thread_local int value = 17;
+thread_local int value = INITIAL_VALUE;
 int main() {
     std::array<int, 3> values{2, 4, 9};
     Reverse r = values.rbegin();
@@ -91,7 +92,7 @@ int main() {
     int seen = 0;
     std::thread worker([&] { seen = value; value = 8; });
     worker.join();
-    if (seen != 17 || value != 103) return 5;
+    if (seen != INITIAL_VALUE || value != 103) return 5;
     const char* env = std::getenv("FTLC_TEST_ENV");
     return !env || std::string_view(env) != "present";
 }
@@ -101,6 +102,25 @@ for opt in -O0 -O3; do
     cc "$tmp/game.o" "$tmp/host.c" -pthread -lm -o "$tmp/game"
     FTLC_TEST_ENV=present "$tmp/game"
 done
+
+# Replaying an entire ELF object and reusing functions after a header edit
+# must both preserve callback, thread startup and TLS relocations.
+(
+    export FTLC_CACHE_DIR="$tmp/cache" FTLC_NOCACHE=0
+    args=(--native-object -std=c++23 -O3 "$tmp/main.cpp" "$tmp/callback.c")
+    "$FTLC" --cache "${args[@]}" -o "$tmp/cached.o"
+    rm "$tmp/cached.o"
+    "$FTLC" --cache "${args[@]}" -o "$tmp/cached.o"
+    cmp "$tmp/game.o" "$tmp/cached.o"
+    test ! -x "$tmp/cached.o"
+    sed -i 's/INITIAL_VALUE 17/INITIAL_VALUE 23/' "$tmp/callback.h"
+    "$FTLC" --cache "${args[@]}" -o "$tmp/cached.o"
+    "$FTLC" --cache=off "${args[@]}" -o "$tmp/fresh.o"
+    ! cmp -s "$tmp/game.o" "$tmp/fresh.o" || exit 1
+    cmp "$tmp/fresh.o" "$tmp/cached.o"
+    cc "$tmp/cached.o" "$tmp/host.c" -pthread -lm -o "$tmp/game"
+    FTLC_TEST_ENV=present "$tmp/game"
+)
 
 example=$(dirname "$(realpath "$0")")
 cat > "$tmp/native.cpp" <<'EOF'

@@ -2993,7 +2993,7 @@ struct CacheSession {
     bool storable = true;
     void inputs_done() { Ftl::Track::recorder = nullptr; }
     void wrote(char kind, const String& path, String&& bytes) {
-        if (kind == 'x') {
+        if (kind == 'x' || kind == 'f') {
             struct stat st;
             if (lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
                 storable = false;
@@ -3579,14 +3579,16 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (inline_notes) IR::collect_inline_notes(true);
     bool facts = !opt.facts.empty() && !opt.emit_ir;
     static Backend::FuncMemo memo;
-    if (Ftl::target_is_x64 && !opt.native_object && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
-        && !co.symbols && !debug_env().syms) {
+    bool pack = Backend::func_code_cache && opt.opt_level > 0;
+    if (Ftl::target_is_x64 && (!opt.native_object || pack) && !opt.emit_ir && !inline_notes && !facts
+        && opt.pgo == Options::Pgo::None && !co.debug && !co.symbols && !debug_env().syms) {
 #if defined(FTL_ARCH_X64)
-        exe.copies = true;
+        exe.copies = !opt.native_object;
 #endif
-        memo.init();
+        // A native object has host callbacks and TLS relocations. It can
+        // use its own code pack, never the standalone runtime image.
+        if (!opt.native_object) memo.init();
         Backend::func_memo = &memo;
-        bool pack = Backend::func_code_cache && opt.opt_level > 0;
         exe.memo_on = memo.image || !memo.record.empty() || !memo.disk.empty() || pack;
         exe.memo_all = !memo.disk.empty() || pack;
     }
@@ -3658,7 +3660,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (cache_session) Ftl::output_copy = &exe_bytes;
     exe.write(opt.output.c_str());
     Ftl::output_copy = nullptr;
-    if (cache_session) cache_session->wrote('x', opt.output, std::move(exe_bytes));
+    if (cache_session) cache_session->wrote(opt.native_object ? 'f' : 'x', opt.output, std::move(exe_bytes));
     {
         Vec<String> outputs;
         if (opt.output != "/dev/null" || !opt.plugin_out.empty()) {
@@ -3796,7 +3798,7 @@ StringView uncached_variable() {
 
 bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache::Config& cfg, Ftl::Hash128& key,
                Ftl::Hash128& pack) {
-    if (opt.emit_ir || opt.native_object || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
+    if (opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
         || opt.time_json || opt.plugin_trace || !opt.facts.empty()
         || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty()
         || opt.fix != Ftl::FixMode::Off)

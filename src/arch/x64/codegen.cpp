@@ -8933,7 +8933,8 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
     h.w.clear();
     h.field("ftlc function code 7").field(salt);
     key_u64(h, (o.isa & (Avx | Bmi | Bmi2 | Lzcnt)) | prefetchw_bit(m, f));
-    key_u64(h, u64(o.optimize) | u64(o.stack_protector) << 5 | u64(o.frame_pointer) << 9 | u64(o.pie) << 10);
+    key_u64(h, u64(o.optimize) | u64(o.stack_protector) << 5 | u64(o.frame_pointer) << 9 | u64(o.pie) << 10
+                   | u64(o.native_object) << 11);
     key_u64(h, u64(m.avx2) | u64(m.zmm) << 1 | u64(m.popcnt) << 2 | u64(m.fma) << 3 | u64(m.avx512) << 4
                    | u64(m.null_checks) << 5 | u64(m.optimize_size) << 6);
     if (f.raises_isa) key_u64(h, f.target_isa);
@@ -9024,6 +9025,9 @@ Hash128 code_key(const Function& f, const Module& m, const CodegenOptions& o, St
 void code_put(String& out, u64 v) { out.append(reinterpret_cast<const char*>(&v), 8); }
 
 String encode_code(const FuncCode& fc, CodeRefs& refs) {
+    // These relocations (including the native pthread entry address) have
+    // no ordinal in the IR's callees. Never replay just their placeholder.
+    if (!fc.asm_calls.empty()) return {};
     String out;
     code_put(out, fc.a.code.size());
     out.append(reinterpret_cast<const char*>(fc.a.code.data()), fc.a.code.size());
